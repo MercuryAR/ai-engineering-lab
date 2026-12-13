@@ -52,8 +52,9 @@ class AnthropicClient(BaseLLMClient):
         """Crea el cliente con la configuración por defecto y el SDK asíncrono.
 
         Si ``api_key`` es ``None``, el SDK resuelve las credenciales desde el
-        entorno (por ejemplo, la variable ``ANTHROPIC_API_KEY``); si no
-        encuentra ninguna, el SDK lanza un error al crear el cliente. Este
+        entorno (por ejemplo, la variable ``ANTHROPIC_API_KEY``). Si no
+        encuentra ninguna, el cliente se crea igual y el SDK lanza el error
+        en la primera solicitud. Este
         constructor no carga archivos ``.env`` ni registra la clave.
         """
         super().__init__(config)
