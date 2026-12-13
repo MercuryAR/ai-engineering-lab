@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*.pyc
+
+# Testing and tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Environment variables and secrets (keep the example template tracked)
+.env
+.env.*
+!.env.example
+
+# Local agent/editor configuration
+.claude/
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
