@@ -1,0 +1,47 @@
+# Integración continua: compila, revisa el estilo (ruff) y corre los tests (pytest).
+# Los tests usan un proveedor simulado: no necesitan API keys ni acceso a la red.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Solo lectura del repositorio: el workflow no publica ni modifica nada.
+permissions:
+  contents: read
+
+# Si llega un push nuevo a la misma rama o PR, cancela la ejecución anterior.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Instalar dependencias
+        run: pip install -r requirements-dev.txt
+
+      - name: Compilar (errores de sintaxis)
+        run: python -m compileall -q -x '(^|/)\.venv/' .
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Tests (pytest)
+        run: pytest -q

@@ -14,6 +14,10 @@ Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, de
 | `schemas.py` | Modelos Pydantic `ChatMessage` y `ModelConfig`. |
 | `requirements.txt` | Dependencias: `openai`, `anthropic`, `pydantic`, `python-dotenv`. |
 | `.env.example` | Plantilla de variables de entorno. |
+| `requirements-dev.txt` | Dependencias de desarrollo: las de `requirements.txt` más `pytest` y `ruff`. |
+| `pyproject.toml` | Configuración de `ruff` y `pytest` (no empaqueta el proyecto). |
+| `tests/` | Tests automáticos con un proveedor simulado: sin red ni API keys. |
+| `.github/workflows/ci.yml` | Integración continua en GitHub Actions. |
 
 ## Requisitos
 
@@ -127,6 +131,18 @@ asyncio.run(demo())
 ```
 
 `ModelConfig` valida `temperature` entre 0 y 2 (por defecto 0.7), `max_tokens` mayor que 0 (por defecto 1024) y `model` no vacío. `ChatMessage` acepta los roles `system`, `user` y `assistant` y rechaza contenido vacío. Los mensajes inválidos lanzan `ValueError` antes de contactar al proveedor.
+
+## Tests y CI
+
+Los tests no llaman a las APIs reales: usan un proveedor simulado, así que no necesitan API keys, red ni archivo `.env`. Con el entorno virtual activado:
+
+```bash
+pip install -r requirements-dev.txt   # dependencias del proyecto + pytest y ruff
+ruff check .                          # estilo y errores comunes
+pytest                                # todos los tests (carpeta tests/)
+```
+
+En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`) instala `requirements-dev.txt` con Python 3.12 y ejecuta `python -m compileall`, `ruff check .` y `pytest -q`. El workflow solo tiene permiso de lectura y no usa secretos.
 
 ## Diseño
 
