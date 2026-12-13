@@ -1,0 +1,151 @@
+# Cliente de LLM robusto y asíncrono
+
+Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, detrás de una interfaz común. Los mensajes y la configuración se validan con Pydantic, las respuestas se obtienen completas (`generate()`) o por fragmentos a medida que llegan (`stream()`), y los errores de la API (red, tiempo de espera, rate limit, cuota, API key inválida) se devuelven como mensajes controlados en lugar de cortar el programa. El script `main.py` valida ambos modos con la pregunta "¿Qué es la entropía?".
+
+## Estructura del proyecto
+
+| Archivo | Propósito |
+|---|---|
+| `main.py` | Script de validación: envía la pregunta en modo normal y en modo streaming. |
+| `llm_manager.py` | `AsyncLLMManager`: elige y crea el cliente según el argumento `provider` o, si se omite, `LLM_PROVIDER`. |
+| `base_client.py` | `BaseLLMClient`: clase base abstracta, política de reintentos, tiempos de espera y formato de errores. |
+| `openai_client.py` | `OpenAIClient`: implementación con `AsyncOpenAI` (Chat Completions). |
+| `anthropic_client.py` | `AnthropicClient`: implementación con `AsyncAnthropic` (Messages). |
+| `schemas.py` | Modelos Pydantic `ChatMessage` y `ModelConfig`. |
+| `requirements.txt` | Dependencias: `openai`, `anthropic`, `pydantic`, `python-dotenv`. |
+| `.env.example` | Plantilla de variables de entorno. |
+
+## Requisitos
+
+- Python 3.12
+- Una API key de OpenAI o de Anthropic (solo la del proveedor que se vaya a usar).
+
+## Instalación
+
+macOS / Linux:
+
+```bash
+git clone https://github.com/MercuryAR/ai-engineering-lab.git
+cd ai-engineering-lab
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Windows (PowerShell): `py -3.12 -m venv .venv; .venv\Scripts\Activate.ps1; pip install -r requirements.txt`
+
+## Configuración
+
+Crea el archivo `.env` a partir de la plantilla y completa los valores:
+
+```bash
+cp .env.example .env
+```
+
+| Variable | Obligatoria | Descripción |
+|---|---|---|
+| `LLM_PROVIDER` | Sí, salvo que se use `--provider` | Proveedor a usar: `openai` o `anthropic` (no distingue mayúsculas). |
+| `OPENAI_API_KEY` | Solo con `openai` | API key de OpenAI; la lee el SDK desde el entorno. |
+| `ANTHROPIC_API_KEY` | Solo con `anthropic` | API key de Anthropic; la lee el SDK desde el entorno. |
+
+El `.env` se carga con `load_dotenv()` sin sobrescribir: si una variable ya está definida en el entorno de la terminal, ese valor tiene prioridad sobre el del `.env`.
+
+El modelo no se configura por variable de entorno. Por defecto se usa `gpt-5.4-mini` (OpenAI) y `claude-opus-5-5` (Anthropic); para cambiarlo, ver `ModelConfig(model=...)` en [Uso como librería](#uso-como-librería).
+
+## Ejecución
+
+Con el entorno virtual activado (así `python` es el de `.venv`):
+
+```bash
+python main.py                        # usa LLM_PROVIDER del .env
+python main.py --provider anthropic   # --provider tiene prioridad sobre LLM_PROVIDER (no distingue mayúsculas)
+```
+
+Formato de la salida (el texto de las respuestas es solo ilustrativo):
+
+```text
+Pregunta: ¿Qué es la entropía?
+
+=== Modo normal (OpenAI) ===
+<respuesta completa del modelo, de ejemplo>
+
+=== Modo streaming (OpenAI) ===
+<la misma pregunta respondida fragmento a fragmento, de ejemplo>
+```
+
+Si la API falla, en lugar de la respuesta aparece un mensaje como `[Error] OpenAI: API key inválida o revocada. Revisa OPENAI_API_KEY en el .env.` y el script continúa con el siguiente modo.
+
+Códigos de salida:
+
+| Código | Significado |
+|---|---|
+| `0` | Ambos modos devolvieron texto sin error. |
+| `1` | Error de configuración (falta o es inválido el proveedor, o falta la API key), o alguno de los modos devolvió un mensaje `[Error]` o una respuesta vacía. |
+| `2` | Argumento de línea de comandos inválido (por ejemplo, `--provider` con un valor distinto de `openai` o `anthropic`). |
+
+## Uso como librería
+
+```python
+import asyncio
+
+from base_client import BaseLLMClient
+from llm_manager import AsyncLLMManager
+from schemas import ChatMessage, ModelConfig
+
+
+async def demo() -> None:
+    config = ModelConfig(temperature=0.3, max_tokens=512)  # model=None usa el modelo por defecto
+    client = AsyncLLMManager(provider="openai", config=config).get_client()
+
+    messages = [
+        ChatMessage(role="system", content="Responde en español de forma breve."),
+        ChatMessage(role="user", content="¿Qué es la entropía?"),
+    ]
+
+    # Modo normal: respuesta completa.
+    answer = await client.generate(messages)
+    if answer.startswith(BaseLLMClient.ERROR_PREFIX):
+        print("Falló la llamada:", answer)
+    else:
+        print(answer)
+
+    # Modo streaming: fragmentos a medida que llegan.
+    async for fragment in client.stream(messages):
+        if fragment.lstrip().startswith(BaseLLMClient.ERROR_PREFIX):
+            print("\nFalló el stream:", fragment.strip())
+        else:
+            print(fragment, end="", flush=True)
+    print()
+
+    # Configuración por llamada: reemplaza por completo la del cliente
+    # (los campos omitidos vuelven a su valor por defecto, p. ej. temperature=0.7).
+    other = ModelConfig(model="gpt-5.4-mini", max_tokens=256)
+    print(await client.generate(messages, config=other))
+
+
+asyncio.run(demo())
+```
+
+`ModelConfig` valida `temperature` entre 0 y 2 (por defecto 0.7), `max_tokens` mayor que 0 (por defecto 1024) y `model` no vacío. `ChatMessage` acepta los roles `system`, `user` y `assistant` y rechaza contenido vacío. Los mensajes inválidos lanzan `ValueError` antes de contactar al proveedor.
+
+## Diseño
+
+- **Validación**: `ChatMessage` (inmutable, sin campos extra) y `ModelConfig` (con `validate_assignment`) son modelos Pydantic v2.
+- **Interfaz común**: `BaseLLMClient` es una clase abstracta (ABC) con `generate()` y `stream()`; `AsyncLLMManager.PROVIDERS` mapea cada nombre a su clase.
+- **Asincronía**: se usan los SDK asíncronos (`AsyncOpenAI`, `AsyncAnthropic`) con `await`, sin llamadas bloqueantes.
+- **Streaming**: `stream()` es un generador asíncrono (`yield`) que se consume con `async for`.
+- **Errores controlados**: los errores de la API se devuelven como texto `"[Error] <Proveedor>: <detalle>"` (`BaseLLMClient.ERROR_PREFIX`); en streaming llegan como último fragmento.
+- **Reintentos**: el SDK reintenta hasta `MAX_RETRIES = 3` veces los errores de conexión, timeouts y HTTP 408, 409, 429 y 5xx.
+- **Tiempo de espera**: `TIMEOUT = 60` segundos por operación de red y `MAX_TOTAL_WAIT = 120` segundos por llamada incluidos los reintentos (en streaming, solo hasta abrir el stream).
+- **Streams**: un stream que ya entregó texto no se reintenta; el texto recibido se conserva y el error se agrega en una línea nueva.
+- **OpenAI**: el límite de tokens se envía como `max_completion_tokens`.
+- **Anthropic**: los mensajes `system` se unen y se envían en el parámetro `system` de nivel superior.
+- **Anthropic**: `temperature` no se envía, porque la versión de API del SDK instalado (`2026-10-21`) la rechaza.
+- **Anthropic**: siempre se envía `output_config={"effort": "low"}` para que el razonamiento no consuma el presupuesto de `max_tokens`; una negativa del modelo (`stop_reason == "refusal"`) se informa como mensaje controlado.
+
+## Seguridad
+
+- El archivo `.env` está en `.gitignore` (solo `.env.example` se versiona); no subas claves reales al repositorio.
+- Las API keys las lee el SDK desde el entorno: el código no las imprime, no las registra y no las incluye en los mensajes de error.
+- Los mensajes de error solo incluyen un resumen breve del campo `message` devuelto por la API (máximo 200 caracteres), nunca el cuerpo completo ni la solicitud.
+- El texto generado por el modelo debe tratarse como no confiable por quien lo consuma.
