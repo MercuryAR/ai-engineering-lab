@@ -75,9 +75,8 @@ class AsyncLLMManager:
         """Devuelve el cliente del proveedor, creándolo solo la primera vez.
 
         Las llamadas siguientes devuelven la misma instancia. Si falta la
-        clave de API, con OpenAI el error del SDK se propaga desde aquí; con
-        Anthropic el cliente se crea y el error aparece en la primera
-        solicitud.
+        clave de API, el constructor del cliente lanza ``ValueError`` y el
+        error se propaga desde aquí (con ambos proveedores).
         """
         if self._client is None:
             client_class = self.PROVIDERS[self.provider]

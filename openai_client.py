@@ -3,13 +3,17 @@
 Implementa el contrato de ``BaseLLMClient``: ``generate()`` envía la
 conversación con ``await client.chat.completions.create(...)`` y ``stream()``
 recorre con ``async for`` el stream del SDK, entregando los fragmentos de
-texto a medida que llegan, sin bloquear el event loop. Importar este módulo
-no realiza llamadas de red ni lee variables de entorno; la clave se resuelve
-al crear el cliente.
+texto a medida que llegan, sin bloquear el event loop. Los errores de red,
+de límite de tasa y demás errores de la API se convierten en un mensaje
+controlado en lugar de cortar el programa. Importar este módulo no realiza
+llamadas de red ni lee variables de entorno; la clave se resuelve al crear
+el cliente.
 """
 
+import asyncio
 from collections.abc import AsyncIterator
 
+import openai
 from openai import AsyncOpenAI
 
 from base_client import BaseLLMClient
@@ -18,6 +22,9 @@ from schemas import ChatMessage, ModelConfig
 
 class OpenAIClient(BaseLLMClient):
     """Cliente asíncrono para la API de Chat Completions de OpenAI."""
+
+    PROVIDER_NAME = "OpenAI"
+    """Nombre del proveedor que aparece en los mensajes de error."""
 
     DEFAULT_MODEL = "gpt-5.4-mini"
     """Modelo usado cuando ``ModelConfig.model`` es ``None``."""
@@ -30,11 +37,22 @@ class OpenAIClient(BaseLLMClient):
         """Crea el cliente con la configuración por defecto y el SDK asíncrono.
 
         Si ``api_key`` es ``None``, el SDK toma la clave de la variable de
-        entorno ``OPENAI_API_KEY``. Este constructor no carga archivos ``.env``
-        ni registra la clave.
+        entorno ``OPENAI_API_KEY``. El SDK se configura con ``MAX_RETRIES``
+        reintentos automáticos y ``TIMEOUT`` segundos por intento. Lanza
+        ``ValueError`` si no hay ninguna clave disponible. Este constructor
+        no carga archivos ``.env`` ni registra la clave.
         """
         super().__init__(config)
-        self._client = AsyncOpenAI(api_key=api_key)
+        try:
+            self._client = AsyncOpenAI(
+                api_key=api_key,
+                max_retries=self.MAX_RETRIES,
+                timeout=self.TIMEOUT,
+            )
+        except openai.OpenAIError as exc:
+            raise ValueError(
+                "Falta la API key de OpenAI: define OPENAI_API_KEY en el .env"
+            ) from exc
 
     def _build_request(
         self,
@@ -56,6 +74,39 @@ class OpenAIClient(BaseLLMClient):
             "max_completion_tokens": resolved.max_tokens,
         }
 
+    def _describe_error(self, exc: Exception) -> str | None:
+        """Traduce una excepción del SDK de OpenAI a un detalle en español.
+
+        Las clases se revisan de la más específica a la más general (por
+        ejemplo, ``APITimeoutError`` es subclase de ``APIConnectionError``).
+        Nunca incluye la API key ni el cuerpo completo de la respuesta.
+        Devuelve ``None`` para excepciones que no son errores de la API.
+        """
+        if isinstance(exc, openai.RateLimitError):
+            if "insufficient_quota" in (exc.code, exc.type):
+                return "cuota agotada. Revisa el plan y la facturación de tu cuenta."
+            return (
+                "límite de solicitudes alcanzado (rate limit). "
+                "Espera unos segundos y vuelve a intentarlo."
+            )
+        if isinstance(exc, openai.AuthenticationError):
+            return "API key inválida o revocada. Revisa OPENAI_API_KEY en el .env."
+        if isinstance(exc, openai.PermissionDeniedError):
+            return "acceso denegado: la API key no tiene permiso para este recurso."
+        if isinstance(exc, openai.APITimeoutError):
+            return "tiempo de espera agotado: el servicio no respondió a tiempo."
+        if isinstance(exc, openai.APIConnectionError):
+            return "error de red: no se pudo conectar con el servicio. Revisa tu conexión."
+        if isinstance(exc, openai.InternalServerError):
+            return "el servicio no está disponible en este momento. Inténtalo más tarde."
+        if isinstance(exc, (openai.BadRequestError, openai.NotFoundError)):
+            return f"solicitud inválida: {self._short_api_detail(exc)}"
+        if isinstance(exc, openai.APIStatusError):
+            return f"error de la API (HTTP {exc.status_code}): {self._short_api_detail(exc)}"
+        if isinstance(exc, openai.APIError):
+            return f"error de la API: {self._short_api_detail(exc)}"
+        return None
+
     async def generate(
         self,
         messages: list[ChatMessage],
@@ -65,11 +116,25 @@ class OpenAIClient(BaseLLMClient):
 
         Valida los mensajes antes de contactar al proveedor (lanza
         ``ValueError`` si no son válidos). Si el modelo no devuelve contenido
-        de texto, retorna una cadena vacía. El texto devuelto proviene del
-        modelo y debe tratarse como no confiable por quien lo consuma.
+        de texto, retorna una cadena vacía.
+
+        Si la API falla (red, tiempo de espera, rate limit, cuota, API key
+        inválida, modelo inexistente, error del servidor...), devuelve un
+        mensaje que empieza con ``"[Error] OpenAI:"`` en lugar de lanzar la
+        excepción. Antes de eso, el SDK ya reintentó los errores transitorios
+        hasta ``MAX_RETRIES`` veces. Si la llamada completa (con reintentos)
+        supera ``MAX_TOTAL_WAIT`` segundos, también devuelve un mensaje
+        controlado. El texto devuelto proviene del modelo y debe tratarse
+        como no confiable por quien lo consuma.
         """
         request = self._build_request(messages, config)
-        response = await self._client.chat.completions.create(**request)
+        try:
+            async with asyncio.timeout(self.MAX_TOTAL_WAIT):
+                response = await self._client.chat.completions.create(**request)
+        except TimeoutError:
+            return self._error_message(self.TOTAL_TIMEOUT_DETAIL)
+        except openai.OpenAIError as exc:
+            return self._api_error_message(exc)
         return response.choices[0].message.content or ""
 
     async def stream(
@@ -86,6 +151,16 @@ class OpenAIClient(BaseLLMClient):
         traen texto. Usa los mismos parámetros que ``generate()``, así que
         unir todos los fragmentos da el mismo texto completo.
 
+        Si la API falla, entrega un último fragmento con el mensaje
+        controlado (``"[Error] OpenAI: ..."``) y termina sin lanzar la
+        excepción. Si el error ocurre después de haber entregado texto (por
+        ejemplo, se corta la conexión a mitad de la respuesta), el texto ya
+        entregado se conserva y el mensaje empieza con un salto de línea. El
+        SDK solo reintenta la solicitud inicial; un stream que ya empezó no
+        se reintenta. Abrir el stream (con reintentos) tiene un tope de
+        ``MAX_TOTAL_WAIT`` segundos; una vez abierto, el tope se quita para
+        no cortar respuestas largas.
+
         La validación de los mensajes ocurre al empezar a iterar (lanza
         ``ValueError`` antes de contactar al proveedor). Si quien consume deja
         de iterar antes de tiempo, al cerrarse el generador se cierra también
@@ -93,13 +168,23 @@ class OpenAIClient(BaseLLMClient):
         tratarse como no confiables.
         """
         request = self._build_request(messages, config)
-        response_stream = await self._client.chat.completions.create(
-            **request, stream=True
-        )
-        async with response_stream:
-            async for chunk in response_stream:
-                if not chunk.choices:
-                    continue
-                text = chunk.choices[0].delta.content
-                if text:
-                    yield text
+        sent_text = False
+        try:
+            async with asyncio.timeout(self.MAX_TOTAL_WAIT) as deadline:
+                response_stream = await self._client.chat.completions.create(
+                    **request, stream=True
+                )
+                deadline.reschedule(None)  # Stream abierto: sin tope total.
+                async with response_stream:
+                    async for chunk in response_stream:
+                        if not chunk.choices:
+                            continue
+                        text = chunk.choices[0].delta.content
+                        if text:
+                            sent_text = True
+                            yield text
+        except TimeoutError:
+            message = self._error_message(self.TOTAL_TIMEOUT_DETAIL)
+            yield f"\n{message}" if sent_text else message
+        except openai.OpenAIError as exc:
+            yield self._api_error_message(exc, after_text=sent_text)
