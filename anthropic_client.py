@@ -4,12 +4,16 @@ Implementa el contrato de ``BaseLLMClient``: ``generate()`` envía la
 conversación con ``await client.messages.create(...)`` y ``stream()`` recorre
 con ``async for`` el stream del SDK (``client.messages.stream(...)``),
 entregando los fragmentos de texto a medida que llegan, sin bloquear el event
-loop. Importar este módulo no realiza llamadas de red ni lee variables de
-entorno; la clave se resuelve al crear el cliente.
+loop. Los errores de red, de límite de tasa y demás errores de la API se
+convierten en un mensaje controlado en lugar de cortar el programa. Importar
+este módulo no realiza llamadas de red ni lee variables de entorno; la clave
+se resuelve al crear el cliente.
 """
 
+import asyncio
 from collections.abc import AsyncIterator
 
+import anthropic
 from anthropic import AsyncAnthropic
 
 from base_client import BaseLLMClient
@@ -32,7 +36,24 @@ class AnthropicClient(BaseLLMClient):
     - Siempre se envía ``output_config={"effort": EFFORT}`` (ver ``EFFORT``).
       Si se elige un modelo que no admite ``effort``, la API puede rechazar
       la solicitud.
+    - Si el modelo se niega a responder (``stop_reason == "refusal"``) se
+      devuelve un mensaje controlado (ver ``REFUSAL_DETAIL``). Si la
+      respuesta se corta por ``max_tokens``, se devuelve el texto parcial
+      sin aviso adicional.
     """
+
+    PROVIDER_NAME = "Anthropic"
+    """Nombre del proveedor que aparece en los mensajes de error."""
+
+    REFUSAL_DETAIL = "El modelo rechazó responder esta solicitud."
+    """Detalle del mensaje controlado cuando ``stop_reason`` es ``"refusal"``."""
+
+    QUOTA_ERRORS = (
+        anthropic.PaymentRequiredError,
+        anthropic.EnforcedSpendLimitReachedError,
+        anthropic.ContractSpendLimitReachedError,
+    )
+    """Errores del SDK que indican falta de saldo o límite de gasto alcanzado."""
 
     DEFAULT_MODEL = "claude-opus-5-5"
     """Modelo usado cuando ``ModelConfig.model`` es ``None``."""
@@ -54,13 +75,30 @@ class AnthropicClient(BaseLLMClient):
         """Crea el cliente con la configuración por defecto y el SDK asíncrono.
 
         Si ``api_key`` es ``None``, el SDK resuelve las credenciales desde el
-        entorno (por ejemplo, la variable ``ANTHROPIC_API_KEY``). Si no
-        encuentra ninguna, el cliente se crea igual y el SDK lanza el error
-        en la primera solicitud. Este
-        constructor no carga archivos ``.env`` ni registra la clave.
+        entorno (por ejemplo, la variable ``ANTHROPIC_API_KEY``). El SDK se
+        configura con ``MAX_RETRIES`` reintentos automáticos y ``TIMEOUT``
+        segundos por intento. Este constructor no carga archivos ``.env`` ni
+        registra la clave.
+
+        Lanza ``ValueError`` si no hay ninguna credencial disponible. El SDK
+        no falla al crearse sin clave (recién lanzaría ``TypeError`` en la
+        primera solicitud), así que se comprueba aquí que haya resuelto
+        alguna: ``api_key``, ``auth_token`` o un proveedor de ``credentials``.
         """
         super().__init__(config)
-        self._client = AsyncAnthropic(api_key=api_key)
+        self._client = AsyncAnthropic(
+            api_key=api_key,
+            max_retries=self.MAX_RETRIES,
+            timeout=self.TIMEOUT,
+        )
+        if not (
+            self._client.api_key
+            or self._client.auth_token
+            or self._client.credentials is not None
+        ):
+            raise ValueError(
+                "Falta la API key de Anthropic: define ANTHROPIC_API_KEY en el .env"
+            )
 
     def _build_request(
         self,
@@ -98,6 +136,46 @@ class AnthropicClient(BaseLLMClient):
             request["system"] = "\n\n".join(system_parts)
         return request
 
+    def _describe_error(self, exc: Exception) -> str | None:
+        """Traduce una excepción del SDK de Anthropic a un detalle en español.
+
+        Las clases se revisan de la más específica a la más general (por
+        ejemplo, ``OverloadedError`` es subclase de ``InternalServerError`` y
+        ``APITimeoutError`` de ``APIConnectionError``). Un error enviado a
+        mitad de un stream llega como ``APIStatusError`` con el código HTTP
+        del stream (200), así que solo se informa el código cuando es un
+        error HTTP real (400 o más); si no, cae en el caso genérico. Nunca
+        incluye la API key ni el cuerpo completo de la
+        respuesta. Devuelve ``None`` para excepciones que no son errores
+        conocidos de la API.
+        """
+        if isinstance(exc, self.QUOTA_ERRORS):
+            return "cuota agotada o límite de gasto alcanzado. Revisa la facturación de tu cuenta."
+        if isinstance(exc, anthropic.RateLimitError):
+            return (
+                "límite de solicitudes alcanzado (rate limit). "
+                "Espera unos segundos y vuelve a intentarlo."
+            )
+        if isinstance(exc, anthropic.AuthenticationError):
+            return "API key inválida o revocada. Revisa ANTHROPIC_API_KEY en el .env."
+        if isinstance(exc, anthropic.PermissionDeniedError):
+            return "acceso denegado: la API key no tiene permiso para este recurso."
+        if isinstance(exc, anthropic.APITimeoutError):
+            return "tiempo de espera agotado: el servicio no respondió a tiempo."
+        if isinstance(exc, anthropic.APIConnectionError):
+            return "error de red: no se pudo conectar con el servicio. Revisa tu conexión."
+        if isinstance(exc, anthropic.OverloadedError):
+            return "el servicio está sobrecargado en este momento. Inténtalo más tarde."
+        if isinstance(exc, anthropic.InternalServerError):
+            return "el servicio no está disponible en este momento. Inténtalo más tarde."
+        if isinstance(exc, (anthropic.BadRequestError, anthropic.NotFoundError)):
+            return f"solicitud inválida: {self._short_api_detail(exc)}"
+        if isinstance(exc, anthropic.APIStatusError) and exc.status_code >= 400:
+            return f"error de la API (HTTP {exc.status_code}): {self._short_api_detail(exc)}"
+        if isinstance(exc, anthropic.APIError):
+            return f"error de la API: {self._short_api_detail(exc)}"
+        return None
+
     async def generate(
         self,
         messages: list[ChatMessage],
@@ -113,13 +191,29 @@ class AnthropicClient(BaseLLMClient):
 
         ``ModelConfig.temperature`` no se envía (ver la documentación de la
         clase). La respuesta puede incluir bloques de razonamiento; solo se
-        concatenan los bloques de tipo ``text``. Si no hay texto (por ejemplo,
-        cuando el modelo rechaza responder), retorna una cadena vacía. El texto
-        devuelto proviene del modelo y debe tratarse como no confiable por
-        quien lo consuma.
+        concatenan los bloques de tipo ``text``. Si no hay texto, retorna una
+        cadena vacía. Si el modelo rechaza responder, retorna solo el mensaje
+        controlado de ``REFUSAL_DETAIL`` (se descarta el texto parcial).
+
+        Si la API falla (red, tiempo de espera, rate limit, cuota, API key
+        inválida, modelo inexistente, sobrecarga...), devuelve un mensaje que
+        empieza con ``"[Error] Anthropic:"`` en lugar de lanzar la excepción.
+        Antes de eso, el SDK ya reintentó los errores transitorios hasta
+        ``MAX_RETRIES`` veces. Si la llamada completa (con reintentos) supera
+        ``MAX_TOTAL_WAIT`` segundos, también devuelve un mensaje controlado.
+        El texto devuelto proviene del modelo y debe tratarse como no
+        confiable por quien lo consuma.
         """
         request = self._build_request(messages, config)
-        response = await self._client.messages.create(**request)
+        try:
+            async with asyncio.timeout(self.MAX_TOTAL_WAIT):
+                response = await self._client.messages.create(**request)
+        except TimeoutError:
+            return self._error_message(self.TOTAL_TIMEOUT_DETAIL)
+        except anthropic.AnthropicError as exc:
+            return self._api_error_message(exc)
+        if response.stop_reason == "refusal":
+            return self._error_message(self.REFUSAL_DETAIL)
         return "".join(
             block.text for block in response.content if block.type == "text"
         )
@@ -140,6 +234,18 @@ class AnthropicClient(BaseLLMClient):
         ``system``, sin ``temperature``, mismo ``output_config``), así que unir
         todos los fragmentos da el mismo texto completo.
 
+        Si la API falla, entrega un último fragmento con el mensaje
+        controlado (``"[Error] Anthropic: ..."``) y termina sin lanzar la
+        excepción. Si el error ocurre después de haber entregado texto (por
+        ejemplo, se corta la conexión o llega un evento de error a mitad de
+        la respuesta), el texto ya entregado se conserva y el mensaje empieza
+        con un salto de línea. El SDK solo reintenta la solicitud inicial; un
+        stream que ya empezó no se reintenta. Abrir el stream (con
+        reintentos) tiene un tope de ``MAX_TOTAL_WAIT`` segundos; una vez
+        abierto, el tope se quita para no cortar respuestas largas. Al
+        terminar se revisa el mensaje final: si el modelo rechazó responder,
+        se entrega también el mensaje controlado de ``REFUSAL_DETAIL``.
+
         La validación de los mensajes ocurre al empezar a iterar (lanza
         ``ValueError`` antes de contactar al proveedor). Si quien consume deja
         de iterar antes de tiempo, al cerrarse el generador el ``async with``
@@ -147,6 +253,22 @@ class AnthropicClient(BaseLLMClient):
         del modelo y deben tratarse como no confiables.
         """
         request = self._build_request(messages, config)
-        async with self._client.messages.stream(**request) as response_stream:
-            async for text in response_stream.text_stream:
-                yield text
+        sent_text = False
+        try:
+            async with asyncio.timeout(self.MAX_TOTAL_WAIT) as deadline:
+                async with self._client.messages.stream(**request) as response_stream:
+                    deadline.reschedule(None)  # Stream abierto: sin tope total.
+                    async for text in response_stream.text_stream:
+                        sent_text = True
+                        yield text
+                    final_message = await response_stream.get_final_message()
+        except TimeoutError:
+            message = self._error_message(self.TOTAL_TIMEOUT_DETAIL)
+            yield f"\n{message}" if sent_text else message
+            return
+        except anthropic.AnthropicError as exc:
+            yield self._api_error_message(exc, after_text=sent_text)
+            return
+        if final_message.stop_reason == "refusal":
+            refusal = self._error_message(self.REFUSAL_DETAIL)
+            yield f"\n{refusal}" if sent_text else refusal
