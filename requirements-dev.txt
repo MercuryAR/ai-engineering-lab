@@ -1,0 +1,4 @@
+# Dependencias de desarrollo: tests y linter (incluye las de ejecución).
+-r requirements.txt
+pytest>=9.2,<10
+ruff>=0.17,<0.18
