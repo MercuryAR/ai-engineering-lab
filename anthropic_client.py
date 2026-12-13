@@ -1,9 +1,11 @@
 """Cliente LLM para Anthropic basado en el SDK oficial asíncrono (``AsyncAnthropic``).
 
 Implementa el contrato de ``BaseLLMClient``: ``generate()`` envía la
-conversación con ``await client.messages.create(...)`` para no bloquear el
-event loop. Importar este módulo no realiza llamadas de red ni lee variables
-de entorno; la clave se resuelve al crear el cliente.
+conversación con ``await client.messages.create(...)`` y ``stream()`` recorre
+con ``async for`` el stream del SDK (``client.messages.stream(...)``),
+entregando los fragmentos de texto a medida que llegan, sin bloquear el event
+loop. Importar este módulo no realiza llamadas de red ni lee variables de
+entorno; la clave se resuelve al crear el cliente.
 """
 
 from collections.abc import AsyncIterator
@@ -60,25 +62,19 @@ class AnthropicClient(BaseLLMClient):
         super().__init__(config)
         self._client = AsyncAnthropic(api_key=api_key)
 
-    async def generate(
+    def _build_request(
         self,
         messages: list[ChatMessage],
-        config: ModelConfig | None = None,
-    ) -> str:
-        """Envía la conversación a Claude y devuelve el texto de la respuesta.
+        config: ModelConfig | None,
+    ) -> dict:
+        """Valida los mensajes y arma los parámetros comunes de la solicitud.
 
-        Valida los mensajes antes de contactar al proveedor (lanza
-        ``ValueError`` si no son válidos o si todos son ``system``). Los
-        mensajes ``system`` se unen con una línea en blanco y se envían en el
-        parámetro ``system``; el resto se envía en orden. Si tras quitarlos el
-        primer mensaje es ``assistant``, se envía tal cual y la API decidirá.
-
+        Lo usan ``generate()`` y ``stream()`` para enviar exactamente los
+        mismos parámetros. Los mensajes ``system`` se unen con una línea en
+        blanco y van en el parámetro ``system``; el resto se envía en orden.
         ``ModelConfig.temperature`` no se envía (ver la documentación de la
-        clase). La respuesta puede incluir bloques de razonamiento; solo se
-        concatenan los bloques de tipo ``text``. Si no hay texto (por ejemplo,
-        cuando el modelo rechaza responder), retorna una cadena vacía. El texto
-        devuelto proviene del modelo y debe tratarse como no confiable por
-        quien lo consuma.
+        clase). Lanza ``ValueError`` si los mensajes no son válidos o si todos
+        son ``system``, antes de contactar al proveedor.
         """
         self._validate_messages(messages)
         resolved = self._resolve_config(config)
@@ -100,7 +96,29 @@ class AnthropicClient(BaseLLMClient):
         }
         if system_parts:
             request["system"] = "\n\n".join(system_parts)
+        return request
 
+    async def generate(
+        self,
+        messages: list[ChatMessage],
+        config: ModelConfig | None = None,
+    ) -> str:
+        """Envía la conversación a Claude y devuelve el texto de la respuesta.
+
+        Valida los mensajes antes de contactar al proveedor (lanza
+        ``ValueError`` si no son válidos o si todos son ``system``). Los
+        mensajes ``system`` se unen con una línea en blanco y se envían en el
+        parámetro ``system``; el resto se envía en orden. Si tras quitarlos el
+        primer mensaje es ``assistant``, se envía tal cual y la API decidirá.
+
+        ``ModelConfig.temperature`` no se envía (ver la documentación de la
+        clase). La respuesta puede incluir bloques de razonamiento; solo se
+        concatenan los bloques de tipo ``text``. Si no hay texto (por ejemplo,
+        cuando el modelo rechaza responder), retorna una cadena vacía. El texto
+        devuelto proviene del modelo y debe tratarse como no confiable por
+        quien lo consuma.
+        """
+        request = self._build_request(messages, config)
         response = await self._client.messages.create(**request)
         return "".join(
             block.text for block in response.content if block.type == "text"
@@ -111,11 +129,24 @@ class AnthropicClient(BaseLLMClient):
         messages: list[ChatMessage],
         config: ModelConfig | None = None,
     ) -> AsyncIterator[str]:
-        """Entregará los tokens a medida que lleguen (pendiente de implementar).
+        """Envía la conversación a Claude y entrega el texto a medida que llega.
 
-        Por ahora lanza ``NotImplementedError`` al iterarlo. El ``yield``
-        inalcanzable mantiene el método como generador asíncrono, igual que
-        en ``BaseLLMClient``.
+        Es un generador asíncrono: abre el stream del SDK con
+        ``async with client.messages.stream(...)`` y recorre con
+        ``async for`` su ``text_stream``, haciendo ``yield`` de cada fragmento
+        de texto. ``text_stream`` solo entrega los deltas de tipo
+        ``text_delta``, así que el razonamiento (thinking) nunca se entrega.
+        Usa los mismos parámetros que ``generate()`` (mensajes ``system`` en
+        ``system``, sin ``temperature``, mismo ``output_config``), así que unir
+        todos los fragmentos da el mismo texto completo.
+
+        La validación de los mensajes ocurre al empezar a iterar (lanza
+        ``ValueError`` antes de contactar al proveedor). Si quien consume deja
+        de iterar antes de tiempo, al cerrarse el generador el ``async with``
+        cierra el stream y la respuesta HTTP del SDK. Los fragmentos provienen
+        del modelo y deben tratarse como no confiables.
         """
-        raise NotImplementedError("El streaming se implementa en la tarea #7")
-        yield  # Inalcanzable: solo marca el método como generador asíncrono.
+        request = self._build_request(messages, config)
+        async with self._client.messages.stream(**request) as response_stream:
+            async for text in response_stream.text_stream:
+                yield text
