@@ -156,7 +156,13 @@ En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`
 - **Streams**: un stream que ya entregó texto no se reintenta; el texto recibido se conserva y el error se agrega en una línea nueva.
 - **OpenAI**: el límite de tokens se envía como `max_completion_tokens`.
 - **Anthropic**: los mensajes `system` se unen y se envían en el parámetro `system` de nivel superior.
-- **Anthropic**: `temperature` no se envía, porque la versión de API del SDK instalado (`2026-10-21`) la rechaza.
+- **Anthropic**: `temperature` no se envía nunca, para ningún modelo: con la versión de API del SDK instalado (`2026-10-21`) los modelos de Claude responden HTTP 400 ante valores no predeterminados, así que la respuesta se genera con el valor por defecto del modelo. Para que el descarte no pase en silencio, si la configuración usada (la del cliente o la de la llamada) trae una `temperature` distinta del valor por defecto de `ModelConfig` (0.7), `AnthropicClient` emite un `UserWarning` que empieza con `"Anthropic ignora ModelConfig.temperature"`; es solo un aviso y la solicitud se envía igual. Con el valor por defecto no se avisa. En `generate()` el aviso aparece al llamar; en `stream()`, por ser un generador asíncrono, aparece al pedir el primer fragmento (`async for`). En ambos casos apunta a la línea del código que llama. Para silenciarlo:
+
+  ```python
+  import warnings
+
+  warnings.filterwarnings("ignore", message="Anthropic ignora", category=UserWarning)
+  ```
 - **Anthropic**: siempre se envía `output_config={"effort": "low"}` para que el razonamiento no consuma el presupuesto de `max_tokens`; una negativa del modelo (`stop_reason == "refusal"`) se informa como mensaje controlado.
 
 ## Seguridad
