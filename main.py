@@ -3,7 +3,13 @@
 Envía la pregunta "¿Qué es la entropía?" al proveedor configurado en el
 archivo ``.env`` (variable ``LLM_PROVIDER``) y muestra la respuesta de las dos
 formas. Los errores de la API (API key inválida, cuota, red...) llegan como
-mensajes controlados y no cortan el programa. Uso::
+mensajes controlados y no cortan el programa.
+
+Salida: el texto del modelo y los encabezados de cada modo van a stdout; los
+mensajes de error (``[Error] ...``, respuesta vacía y errores de
+configuración) van a stderr. Así ``python main.py > respuesta.txt`` guarda
+solo la respuesta y los errores siguen viéndose en la terminal. El código de
+salida es 0 si ambos modos respondieron bien y 1 si no. Uso::
 
     python main.py
     python main.py --provider anthropic
@@ -44,34 +50,67 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def print_error(message: str) -> None:
+    """Escribe un mensaje de error en stderr.
+
+    Antes vacía stdout para que, si ambas salidas van a la misma terminal o
+    archivo (``2>&1``), el error aparezca después del texto ya impreso.
+    """
+    sys.stdout.flush()
+    print(message, file=sys.stderr, flush=True)
+
+
 async def run_normal(client: BaseLLMClient) -> bool:
-    """Modo normal: espera la respuesta completa. Devuelve True si no hubo error."""
+    """Modo normal: espera la respuesta completa. Devuelve True si no hubo error.
+
+    La respuesta va a stdout. Un mensaje ``[Error] ...`` o una respuesta
+    vacía (``EMPTY_ANSWER``) son fallos y van a stderr.
+    """
     print(f"\n=== Modo normal ({client.PROVIDER_NAME}) ===")
     answer = await client.generate(MESSAGES)
     if not answer.strip():
-        print(EMPTY_ANSWER)
+        print_error(EMPTY_ANSWER)
+        return False
+    if answer.startswith(BaseLLMClient.ERROR_PREFIX):
+        print_error(answer)
         return False
     print(answer)
-    return not answer.startswith(BaseLLMClient.ERROR_PREFIX)
+    return True
 
 
 async def run_streaming(client: BaseLLMClient) -> bool:
-    """Modo streaming: muestra cada fragmento al llegar. Devuelve True si no hubo error."""
+    """Modo streaming: muestra cada fragmento al llegar. Devuelve True si no hubo error.
+
+    Los fragmentos de texto van a stdout a medida que llegan. El fragmento de
+    error (``[Error] ...``, que llega último y puede venir después de texto
+    parcial) y el aviso de respuesta vacía van a stderr. Si ya se había
+    impreso texto, primero se cierra esa línea en stdout para que el error
+    no quede pegado a la respuesta.
+    """
     print(f"\n=== Modo streaming ({client.PROVIDER_NAME}) ===")
     ok = True
     received_text = False
+    line_open = False  # Hay texto en stdout sin salto de línea final.
     # aclosing() garantiza que el stream se cierre aunque se salga antes del bucle.
     async with contextlib.aclosing(client.stream(MESSAGES)) as fragments:
         async for fragment in fragments:
             if fragment.lstrip().startswith(BaseLLMClient.ERROR_PREFIX):
                 ok = False
-            elif fragment.strip():
+                if line_open:
+                    print(flush=True)
+                    line_open = False
+                print_error(fragment.lstrip())
+                continue
+            if fragment.strip():
                 received_text = True
-            print(fragment, end="", flush=True)
+            if fragment:
+                print(fragment, end="", flush=True)
+                line_open = not fragment.endswith("\n")
+    if line_open:
+        print(flush=True)
     if ok and not received_text:
-        print(EMPTY_ANSWER, end="")
+        print_error(EMPTY_ANSWER)
         ok = False
-    print()
     return ok
 
 

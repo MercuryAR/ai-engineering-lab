@@ -77,7 +77,7 @@ Pregunta: ¿Qué es la entropía?
 <la misma pregunta respondida fragmento a fragmento, de ejemplo>
 ```
 
-Si la API falla, en lugar de la respuesta aparece un mensaje como `[Error] OpenAI: API key inválida o revocada. Revisa OPENAI_API_KEY en el .env.` y el script continúa con el siguiente modo.
+El texto del modelo y los encabezados `=== Modo ... ===` van a stdout; los mensajes de error van a stderr. Si la API falla, en lugar de la respuesta se escribe en stderr un mensaje como `[Error] OpenAI: API key inválida o revocada. Revisa OPENAI_API_KEY en el .env.` y el script continúa con el siguiente modo. En streaming, si el error llega después de parte del texto, ese texto queda en stdout y el error aparece en una línea aparte en stderr. Una respuesta vacía también se informa en stderr (`(El modelo no devolvió texto.)`). Por eso `python main.py > respuesta.txt` guarda solo la respuesta y los errores siguen viéndose en la terminal.
 
 Códigos de salida:
 
@@ -86,6 +86,37 @@ Códigos de salida:
 | `0` | Ambos modos devolvieron texto sin error. |
 | `1` | Error de configuración (falta o es inválido el proveedor, o falta la API key), o alguno de los modos devolvió un mensaje `[Error]` o una respuesta vacía. |
 | `2` | Argumento de línea de comandos inválido (por ejemplo, `--provider` con un valor distinto de `openai` o `anthropic`). |
+
+### Pruebas con claves reales
+
+Prueba manual del 2026-12-14 con claves reales en el `.env`, con los modelos por defecto (`gpt-5.4-mini` y `claude-opus-5-5`). Las variables definidas en la terminal tienen prioridad sobre el `.env`, por eso `OPENAI_API_KEY=` (vacía) sirve para simular que falta la clave.
+
+| Caso | Comando | Código de salida | Dónde aparece el mensaje | Mensaje |
+|---|---|---|---|---|
+| OpenAI correcto | `python main.py --provider openai` | `0` | stdout | Respuesta en modo normal y en streaming |
+| Anthropic correcto | `python main.py --provider anthropic` | `0` | stdout | Respuesta en modo normal y en streaming |
+| Falta la API key (OpenAI) | `OPENAI_API_KEY= python main.py --provider openai` | `1` | stderr | `Error de configuración: Falta la API key de OpenAI: define OPENAI_API_KEY en el .env` |
+| Falta la API key (Anthropic) | `ANTHROPIC_API_KEY= python main.py --provider anthropic` | `1` | stderr | `Error de configuración: Falta la API key de Anthropic: define ANTHROPIC_API_KEY en el .env` |
+| API key inválida (OpenAI) | `OPENAI_API_KEY=sk-invalida-de-prueba python main.py --provider openai` | `1` | stderr | `[Error] OpenAI: API key inválida o revocada. Revisa OPENAI_API_KEY en el .env.` (en ambos modos) |
+| API key inválida (Anthropic) | `ANTHROPIC_API_KEY=sk-ant-invalida-de-prueba python main.py --provider anthropic` | `1` | stderr | `[Error] Anthropic: API key inválida o revocada. Revisa ANTHROPIC_API_KEY en el .env.` (en ambos modos) |
+| Proveedor inválido (argumento) | `python main.py --provider gemini` | `2` | stderr | `argument --provider: invalid choice: 'gemini' (choose from anthropic, openai)` |
+| Proveedor inválido (variable) | `LLM_PROVIDER=gemini python main.py` | `1` | stderr | `Error de configuración: Proveedor de LLM no válido: 'gemini'. ...` |
+| Sin red, simulado (OpenAI) | `HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 python main.py --provider openai` | `1` | stderr | `[Error] OpenAI: error de red: no se pudo conectar con el servicio. Revisa tu conexión.` (en ambos modos) |
+| Sin red, simulado (Anthropic) | `HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 python main.py --provider anthropic` | `1` | stderr | `[Error] Anthropic: error de red: no se pudo conectar con el servicio. Revisa tu conexión.` (en ambos modos) |
+
+El caso "sin red" se simuló con un proxy local inexistente (los SDK respetan las variables de proxy del entorno), sin desconectar la máquina; tardó unos 7 segundos por los reintentos del SDK. En una primera corrida los errores de la API (`[Error] ...`) salían por stdout; se cambió `main.py` para que vayan a stderr en ambos modos (el texto del modelo sigue en stdout y los códigos de salida no cambian) y se repitieron con claves reales los casos correctos, de API key inválida y sin red, con los resultados de la tabla. El cambio también está cubierto por los tests de `tests/test_main.py` con un proveedor simulado.
+
+Extracto de la salida real (primeras líneas de cada respuesta en modo normal):
+
+```text
+=== Modo normal (OpenAI) ===
+La **entropía** es una medida del **desorden** o de la **dispersión de la energía** en un sistema.
+...
+
+=== Modo normal (Anthropic) ===
+La **entropía** es una magnitud que mide el grado de desorden de un sistema o, más precisamente, el número de formas microscópicas en que puede organizarse sin que cambie su estado observable.
+...
+```
 
 ## Uso como librería
 

@@ -1,13 +1,22 @@
-"""Tests del script ``main.py``: códigos de salida con un proveedor simulado."""
+"""Tests del script ``main.py`` con un proveedor simulado.
+
+Cubren los códigos de salida y a qué salida va cada mensaje: el texto del
+modelo a stdout y los mensajes de error a stderr.
+"""
 
 import asyncio
 
+import httpx2
 import pytest
 
 import main
+from base_client import BaseLLMClient
 from llm_manager import AsyncLLMManager
 
 OPENAI_401 = {"error": {"message": "clave inválida", "type": "x", "code": "x"}}
+ANTHROPIC_401 = {"type": "error", "error": {"type": "x", "message": "clave inválida"}}
+API_401 = {"openai": OPENAI_401, "anthropic": ANTHROPIC_401}
+PROVIDERS = ["openai", "anthropic"]
 
 
 def _run_main(monkeypatch, *args):
@@ -15,18 +24,95 @@ def _run_main(monkeypatch, *args):
     return asyncio.run(main.main())
 
 
-@pytest.mark.parametrize(
-    ("status", "exit_code"),
-    [(200, 0), (401, 1)],
-)
-def test_exit_code_depends_on_api_result(monkeypatch, capsys, fake_provider, status, exit_code):
-    client, requests = fake_provider("openai", status=status, error=OPENAI_401)
+def _use_client(monkeypatch, client):
     monkeypatch.setattr(AsyncLLMManager, "get_client", lambda self: client)
 
-    assert _run_main(monkeypatch, "--provider", "openai") == exit_code
-    output = capsys.readouterr().out
+
+class ScriptedClient(BaseLLMClient):
+    """Cliente mínimo que entrega fragmentos fijos, para casos difíciles de simular por HTTP."""
+
+    PROVIDER_NAME = "Simulado"
+
+    def __init__(self, answer, fragments):
+        super().__init__()
+        self.answer = answer
+        self.fragments = fragments
+
+    async def generate(self, messages, config=None):
+        return self.answer
+
+    async def stream(self, messages, config=None):
+        for fragment in self.fragments:
+            yield fragment
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_success_prints_text_to_stdout_and_nothing_to_stderr(
+    monkeypatch, capsys, fake_provider, provider
+):
+    client, requests = fake_provider(provider, chunks=["Hola", " mundo"])
+    _use_client(monkeypatch, client)
+
+    assert _run_main(monkeypatch, "--provider", provider) == 0
+    captured = capsys.readouterr()
     assert len(requests) == 2  # Modo normal y modo streaming.
-    assert ("[Error]" in output) == (exit_code == 1)
+    assert captured.err == ""
+    assert captured.out.count("Hola mundo") == 2  # Una vez por modo.
+    assert "=== Modo normal" in captured.out
+    assert "=== Modo streaming" in captured.out
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"status": 401}, "API key inválida"),
+        ({"exc": httpx2.ConnectError("sin red")}, "error de red"),
+    ],
+    ids=["api-key-invalida", "sin-red"],
+)
+def test_api_errors_go_to_stderr_in_both_modes(
+    monkeypatch, capsys, fake_provider, provider, kwargs, expected
+):
+    if "status" in kwargs:
+        kwargs = {**kwargs, "error": API_401[provider]}
+    client, requests = fake_provider(provider, **kwargs)
+    _use_client(monkeypatch, client)
+
+    assert _run_main(monkeypatch, "--provider", provider) == 1
+    captured = capsys.readouterr()
+    assert len(requests) == 2  # Se intentaron ambos modos.
+    assert "[Error]" not in captured.out
+    error_lines = [line for line in captured.err.splitlines() if line.startswith("[Error]")]
+    assert len(error_lines) == 2  # Un mensaje por modo, cada uno en su propia línea.
+    assert all(expected in line for line in error_lines)
+    # Los encabezados siguen en stdout.
+    assert "=== Modo normal" in captured.out
+    assert "=== Modo streaming" in captured.out
+
+
+def test_stream_error_after_partial_text(capsys):
+    client = ScriptedClient(
+        answer="Hola",
+        fragments=["La ", "entropía", "\n[Error] Simulado: error de red: corte."],
+    )
+    assert asyncio.run(main.run_streaming(client)) is False
+    captured = capsys.readouterr()
+    # El texto parcial queda en stdout, con su línea cerrada.
+    assert captured.out.endswith("La entropía\n")
+    assert "[Error]" not in captured.out
+    # El error va a stderr, en su propia línea y sin el salto inicial.
+    assert captured.err == "[Error] Simulado: error de red: corte.\n"
+
+
+@pytest.mark.parametrize("answer", ["", "   "])
+def test_empty_answer_goes_to_stderr(capsys, answer):
+    client = ScriptedClient(answer=answer, fragments=[answer])
+    assert asyncio.run(main.run_normal(client)) is False
+    assert asyncio.run(main.run_streaming(client)) is False
+    captured = capsys.readouterr()
+    assert main.EMPTY_ANSWER not in captured.out
+    assert captured.err.count(main.EMPTY_ANSWER) == 2
 
 
 @pytest.mark.parametrize(
