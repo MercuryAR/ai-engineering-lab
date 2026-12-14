@@ -179,3 +179,145 @@ def test_anthropic_rejects_only_system_messages(fake_provider):
 def test_missing_api_key_raises_value_error(client_class):
     with pytest.raises(ValueError, match="Falta la API key"):
         client_class()
+
+
+# --- Reintentos y tiempo de espera configurables ----------------------------
+
+
+@pytest.mark.parametrize("client_class", [OpenAIClient, AnthropicClient])
+def test_sdk_uses_default_retries_and_timeout(client_class, dummy_key):
+    client = client_class(api_key=dummy_key)
+    assert (client.max_retries, client.timeout) == (3, 60.0)
+    assert client._client.max_retries == BaseLLMClient.MAX_RETRIES == 3
+    assert client._client.timeout == BaseLLMClient.TIMEOUT == 60.0
+    assert client.max_conversation_tokens is None
+
+
+@pytest.mark.parametrize("client_class", [OpenAIClient, AnthropicClient])
+@pytest.mark.parametrize(("max_retries", "timeout"), [(5, 12.5), (0, 1), (10, 120)])
+def test_constructor_retries_and_timeout_reach_sdk(client_class, dummy_key, max_retries, timeout):
+    client = client_class(api_key=dummy_key, max_retries=max_retries, timeout=timeout)
+    assert client._client.max_retries == max_retries
+    assert client._client.timeout == float(timeout)
+
+
+@pytest.mark.parametrize("client_class", [OpenAIClient, AnthropicClient])
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"max_retries": -1}, "max_retries"),
+        ({"max_retries": 11}, "max_retries"),
+        ({"max_retries": True}, "max_retries"),
+        ({"max_retries": 2.0}, "max_retries"),
+        ({"max_retries": "3"}, "max_retries"),
+        ({"timeout": 0}, "timeout"),
+        ({"timeout": -5.0}, "timeout"),
+        ({"timeout": 120.5}, "timeout"),
+        ({"timeout": float("inf")}, "timeout"),
+        ({"timeout": float("nan")}, "timeout"),
+        ({"timeout": True}, "timeout"),
+        ({"timeout": "60"}, "timeout"),
+        ({"max_conversation_tokens": 0}, "max_conversation_tokens"),
+        ({"max_conversation_tokens": -10}, "max_conversation_tokens"),
+        ({"max_conversation_tokens": 1.5}, "max_conversation_tokens"),
+        ({"max_conversation_tokens": True}, "max_conversation_tokens"),
+    ],
+)
+def test_invalid_limits_raise_value_error(client_class, dummy_key, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        client_class(api_key=dummy_key, **kwargs)
+
+
+# --- Uso y límite de tokens por conversación ---------------------------------
+
+
+@pytest.mark.parametrize("mode", ["generate", "stream"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_tokens_used_accumulates_input_and_output(fake_provider, messages, mode, provider):
+    client, requests = fake_provider(provider, usage=(10, 5))
+    assert client.tokens_used == 0
+    assert _call(client, mode, messages) == "Hola mundo"
+    assert client.tokens_used == 15
+    _call(client, mode, messages)
+    assert client.tokens_used == 30
+    assert len(requests) == 2
+
+
+def test_openai_stream_requests_usage_and_skips_usage_chunk(fake_provider, messages):
+    client, requests = fake_provider("openai", chunks=["a", "b"], usage=(7, 2))
+    fragments = asyncio.run(_collect(client.stream(messages)))
+    assert fragments == ["a", "b"]  # El fragmento final de uso no entrega texto.
+    assert requests[0]["stream_options"] == {"include_usage": True}
+    assert client.tokens_used == 9
+
+
+@pytest.mark.parametrize("mode", ["generate", "stream"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_token_limit_blocks_next_call_without_request(fake_provider, messages, mode, provider):
+    client, requests = fake_provider(provider, usage=(10, 5), max_conversation_tokens=15)
+    _call(client, mode, messages)
+    name = client.PROVIDER_NAME
+    expected = (
+        f"[Error] {name}: límite de tokens de la conversación alcanzado "
+        "(usados 15 de 15). Usa reset_usage() para empezar otra."
+    )
+    if mode == "generate":
+        assert asyncio.run(client.generate(messages)) == expected
+    else:
+        assert asyncio.run(_collect(client.stream(messages))) == [expected]
+    assert len(requests) == 1  # La llamada bloqueada no contactó al proveedor.
+    assert client.tokens_used == 15
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_single_call_can_exceed_limit_then_blocks(fake_provider, messages, provider):
+    client, requests = fake_provider(provider, usage=(10, 5), max_conversation_tokens=1)
+    assert asyncio.run(client.generate(messages)) == "Hola mundo"
+    assert client.tokens_used == 15  # El límite se revisa antes de llamar, no durante.
+    assert "usados 15 de 1" in asyncio.run(client.generate(messages))
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("mode", ["generate", "stream"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_reset_usage_starts_new_conversation(fake_provider, messages, mode, provider):
+    client, requests = fake_provider(provider, usage=(10, 5), max_conversation_tokens=15)
+    _call(client, mode, messages)
+    assert _call(client, mode, messages).startswith(BaseLLMClient.ERROR_PREFIX)
+    client.reset_usage()
+    assert client.tokens_used == 0
+    assert _call(client, mode, messages) == "Hola mundo"
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_without_limit_calls_are_not_blocked(fake_provider, messages, provider):
+    client, requests = fake_provider(provider, usage=(1000, 1000))
+    for _ in range(5):
+        assert asyncio.run(client.generate(messages)) == "Hola mundo"
+    assert client.tokens_used == 10000
+    assert len(requests) == 5
+
+
+@pytest.mark.parametrize("mode", ["generate", "stream"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_missing_usage_counts_zero(fake_provider, messages, mode, provider):
+    client, _ = fake_provider(provider, usage=None, max_conversation_tokens=10)
+    assert _call(client, mode, messages) == "Hola mundo"
+    assert client.tokens_used == 0
+
+
+@pytest.mark.parametrize("mode", ["generate", "stream"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_failed_call_does_not_count_tokens(fake_provider, messages, mode, provider):
+    client, _ = fake_provider(provider, status=500, error={})
+    assert _call(client, mode, messages).startswith(BaseLLMClient.ERROR_PREFIX)
+    assert client.tokens_used == 0
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_invalid_messages_still_raise_when_limit_reached(fake_provider, messages, provider):
+    client, _ = fake_provider(provider, usage=(10, 5), max_conversation_tokens=1)
+    asyncio.run(client.generate(messages))
+    with pytest.raises(ValueError):
+        asyncio.run(client.generate([]))

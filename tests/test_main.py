@@ -131,3 +131,20 @@ def test_invalid_provider_argument_exits_with_2(monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         _run_main(monkeypatch, "--provider", "gemini")
     assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("LLM_MAX_RETRIES", "abc"),
+        ("LLM_TIMEOUT", "0"),
+        ("LLM_MAX_CONVERSATION_TOKENS", "-5"),
+    ],
+)
+def test_invalid_limit_env_var_is_config_error(monkeypatch, capsys, name, value):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-no-real")
+    monkeypatch.setenv(name, value)
+    assert _run_main(monkeypatch, "--provider", "openai") == 1
+    err = capsys.readouterr().err
+    assert "Error de configuración" in err
+    assert name in err

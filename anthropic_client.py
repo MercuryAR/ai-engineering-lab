@@ -89,25 +89,37 @@ class AnthropicClient(BaseLLMClient):
         self,
         config: ModelConfig | None = None,
         api_key: str | None = None,
+        *,
+        max_retries: int | None = None,
+        timeout: float | None = None,
+        max_conversation_tokens: int | None = None,
     ) -> None:
         """Crea el cliente con la configuración por defecto y el SDK asíncrono.
 
         Si ``api_key`` es ``None``, el SDK resuelve las credenciales desde el
         entorno (por ejemplo, la variable ``ANTHROPIC_API_KEY``). El SDK se
-        configura con ``MAX_RETRIES`` reintentos automáticos y ``TIMEOUT``
-        segundos por intento. Este constructor no carga archivos ``.env`` ni
-        registra la clave.
+        configura con ``max_retries`` reintentos automáticos y ``timeout``
+        segundos por intento (por defecto ``MAX_RETRIES`` y ``TIMEOUT``).
+        ``max_conversation_tokens`` es el límite opcional de tokens de la
+        conversación (ver ``BaseLLMClient``). Este constructor no carga
+        archivos ``.env`` ni registra la clave.
 
-        Lanza ``ValueError`` si no hay ninguna credencial disponible. El SDK
+        Lanza ``ValueError`` si algún valor no es válido o si no hay ninguna
+        credencial disponible. El SDK
         no falla al crearse sin clave (recién lanzaría ``TypeError`` en la
         primera solicitud), así que se comprueba aquí que haya resuelto
         alguna: ``api_key``, ``auth_token`` o un proveedor de ``credentials``.
         """
-        super().__init__(config)
+        super().__init__(
+            config,
+            max_retries=max_retries,
+            timeout=timeout,
+            max_conversation_tokens=max_conversation_tokens,
+        )
         self._client = AsyncAnthropic(
             api_key=api_key,
-            max_retries=self.MAX_RETRIES,
-            timeout=self.TIMEOUT,
+            max_retries=self.max_retries,
+            timeout=self.timeout,
         )
         if not (
             self._client.api_key
@@ -234,8 +246,15 @@ class AnthropicClient(BaseLLMClient):
         ``MAX_TOTAL_WAIT`` segundos, también devuelve un mensaje controlado.
         El texto devuelto proviene del modelo y debe tratarse como no
         confiable por quien lo consuma.
+
+        Si ya se alcanzó ``max_conversation_tokens``, devuelve el mensaje
+        controlado de ``TOKEN_LIMIT_DETAIL`` sin contactar al proveedor. Una
+        respuesta correcta (incluida una negativa del modelo) suma
+        ``usage.input_tokens`` y ``usage.output_tokens`` a ``tokens_used``.
         """
         request = self._build_request(messages, config)
+        if (limit_error := self._token_limit_error()) is not None:
+            return limit_error
         try:
             async with asyncio.timeout(self.MAX_TOTAL_WAIT):
                 response = await self._client.messages.create(**request)
@@ -243,6 +262,7 @@ class AnthropicClient(BaseLLMClient):
             return self._error_message(self.TOTAL_TIMEOUT_DETAIL)
         except anthropic.AnthropicError as exc:
             return self._api_error_message(exc)
+        self._add_usage_from(response)
         if response.stop_reason == "refusal":
             return self._error_message(self.REFUSAL_DETAIL)
         return "".join(
@@ -285,8 +305,16 @@ class AnthropicClient(BaseLLMClient):
         de iterar antes de tiempo, al cerrarse el generador el ``async with``
         cierra el stream y la respuesta HTTP del SDK. Los fragmentos provienen
         del modelo y deben tratarse como no confiables.
+
+        Si ya se alcanzó ``max_conversation_tokens``, entrega solo el mensaje
+        controlado de ``TOKEN_LIMIT_DETAIL`` sin contactar al proveedor. El
+        uso del mensaje final (``final_message.usage``) se suma solo si el
+        stream termina sin error.
         """
         request = self._build_request(messages, config)
+        if (limit_error := self._token_limit_error()) is not None:
+            yield limit_error
+            return
         sent_text = False
         try:
             async with asyncio.timeout(self.MAX_TOTAL_WAIT) as deadline:
@@ -303,6 +331,19 @@ class AnthropicClient(BaseLLMClient):
         except anthropic.AnthropicError as exc:
             yield self._api_error_message(exc, after_text=sent_text)
             return
+        self._add_usage_from(final_message)
         if final_message.stop_reason == "refusal":
             refusal = self._error_message(self.REFUSAL_DETAIL)
             yield f"\n{refusal}" if sent_text else refusal
+
+    def _add_usage_from(self, message: object) -> None:
+        """Suma a ``tokens_used`` el uso de un ``Message`` de Anthropic.
+
+        Cuenta ``input_tokens`` y ``output_tokens``. Si el mensaje no trae
+        ``usage`` o le faltan esos campos, esa respuesta suma 0.
+        """
+        usage = getattr(message, "usage", None)
+        self._add_usage(
+            getattr(usage, "input_tokens", None),
+            getattr(usage, "output_tokens", None),
+        )
