@@ -6,6 +6,7 @@ controlados. No se hacen llamadas reales.
 """
 
 import asyncio
+import warnings
 
 import httpx2
 import pytest
@@ -62,12 +63,55 @@ def test_openai_request_parameters(fake_provider, messages):
 
 def test_anthropic_request_parameters(fake_provider, messages):
     client, requests = fake_provider("anthropic")
-    asyncio.run(client.generate(messages, ModelConfig(temperature=0.2, max_tokens=50)))
+    with pytest.warns(UserWarning, match="Anthropic ignora"):
+        asyncio.run(client.generate(messages, ModelConfig(temperature=0.2, max_tokens=50)))
     body = requests[0]
     assert body["system"] == "Responde breve."
     assert body["messages"] == [{"role": "user", "content": "¿Qué es la entropía?"}]
     assert body["max_tokens"] == 50
     assert "temperature" not in body
+
+
+# --- Anthropic: temperature ignorada con aviso -------------------------------
+
+
+async def _consume_anthropic(client, mode, messages, config):
+    """Llama a ``generate`` o itera ``stream`` desde una corrutina de este archivo."""
+    if mode == "generate":
+        return await client.generate(messages, config)
+    return "".join([fragment async for fragment in client.stream(messages, config)])
+
+
+@pytest.mark.parametrize("mode", ["generate", "stream"])
+def test_anthropic_warns_when_temperature_is_not_default(fake_provider, messages, mode):
+    client, requests = fake_provider("anthropic", chunks=["Hola"])
+    config = ModelConfig(temperature=0.2)
+    expected = r"Anthropic ignora ModelConfig\.temperature=0\.2"
+    with pytest.warns(UserWarning, match=expected) as caught:
+        result = asyncio.run(_consume_anthropic(client, mode, messages, config))
+    assert result == "Hola"  # Es solo un aviso: la solicitud se envía igual.
+    assert len(requests) == 1
+    assert "temperature" not in requests[0]
+    # stacklevel apunta al código de quien llama, no a anthropic_client.py.
+    assert caught[0].filename == __file__
+
+
+@pytest.mark.parametrize("mode", ["generate", "stream"])
+@pytest.mark.parametrize("config", [None, ModelConfig(), ModelConfig(temperature=0.7)])
+def test_anthropic_no_warning_with_default_temperature(fake_provider, messages, mode, config):
+    client, requests = fake_provider("anthropic", chunks=["Hola"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # Cualquier aviso haría fallar el test.
+        result = asyncio.run(_consume_anthropic(client, mode, messages, config))
+    assert result == "Hola"
+    assert "temperature" not in requests[0]
+
+
+def test_anthropic_client_config_temperature_warns(fake_provider, messages):
+    client, _ = fake_provider("anthropic")
+    client.config = ModelConfig(temperature=1.5)  # Configuración del cliente, no por llamada.
+    with pytest.warns(UserWarning, match="Anthropic ignora"):
+        asyncio.run(client.generate(messages))
 
 
 # --- Errores controlados ----------------------------------------------------

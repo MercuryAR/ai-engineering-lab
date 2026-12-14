@@ -11,6 +11,7 @@ se resuelve al crear el cliente.
 """
 
 import asyncio
+import warnings
 from collections.abc import AsyncIterator
 
 import anthropic
@@ -28,7 +29,12 @@ class AnthropicClient(BaseLLMClient):
     - ``ModelConfig.temperature`` se ignora: los modelos actuales de Claude
       rechazan valores no predeterminados de ``temperature`` (HTTP 400), y con
       la versión de API que usa el SDK instalado (``2026-10-21``) enviarlo
-      devuelve error en todos los modelos. Por eso este cliente nunca lo envía.
+      devuelve error en todos los modelos. Por eso este cliente nunca lo envía,
+      para ningún modelo: no se decide por modelo ni por versión de API.
+      Para que el descarte no pase en silencio, si la configuración resuelta
+      trae una ``temperature`` distinta del valor por defecto de
+      ``ModelConfig`` se emite un ``UserWarning`` (ver
+      ``TEMPERATURE_WARNING``). Es solo un aviso: la solicitud se envía igual.
     - Los mensajes con rol ``system`` no van en la lista ``messages``: la API
       los recibe en el parámetro ``system``.
     - ``max_tokens`` es obligatorio en esta API y se toma de
@@ -54,6 +60,18 @@ class AnthropicClient(BaseLLMClient):
         anthropic.ContractSpendLimitReachedError,
     )
     """Errores del SDK que indican falta de saldo o límite de gasto alcanzado."""
+
+    TEMPERATURE_WARNING = (
+        "Anthropic ignora ModelConfig.temperature={temperature}: no se envía a la "
+        "API porque la versión que usa el SDK instalado (2026-10-21) rechaza "
+        "valores no predeterminados (HTTP 400). La respuesta se genera con el "
+        "valor por defecto del modelo."
+    )
+    """Aviso (``UserWarning``) cuando se pide una ``temperature`` no predeterminada.
+
+    Se puede silenciar con el módulo ``warnings``, por ejemplo
+    ``warnings.filterwarnings("ignore", message="Anthropic ignora", category=UserWarning)``.
+    """
 
     DEFAULT_MODEL = "claude-opus-5-5"
     """Modelo usado cuando ``ModelConfig.model`` es ``None``."""
@@ -111,8 +129,11 @@ class AnthropicClient(BaseLLMClient):
         mismos parámetros. Los mensajes ``system`` se unen con una línea en
         blanco y van en el parámetro ``system``; el resto se envía en orden.
         ``ModelConfig.temperature`` no se envía (ver la documentación de la
-        clase). Lanza ``ValueError`` si los mensajes no son válidos o si todos
-        son ``system``, antes de contactar al proveedor.
+        clase); si difiere del valor por defecto de ``ModelConfig`` se emite un
+        ``UserWarning`` con ``stacklevel=3``, para que apunte a la línea de
+        quien llamó a ``generate()`` o itera ``stream()``, no a este módulo.
+        Lanza ``ValueError`` si los mensajes no son válidos o si todos son
+        ``system``, antes de contactar al proveedor (y antes de avisar).
         """
         self._validate_messages(messages)
         resolved = self._resolve_config(config)
@@ -134,6 +155,15 @@ class AnthropicClient(BaseLLMClient):
         }
         if system_parts:
             request["system"] = "\n\n".join(system_parts)
+
+        default_temperature = ModelConfig.model_fields["temperature"].default
+        if resolved.temperature != default_temperature:
+            # stacklevel=3: _build_request -> generate()/stream() -> quien llama.
+            warnings.warn(
+                self.TEMPERATURE_WARNING.format(temperature=resolved.temperature),
+                UserWarning,
+                stacklevel=3,
+            )
         return request
 
     def _describe_error(self, exc: Exception) -> str | None:
@@ -190,7 +220,8 @@ class AnthropicClient(BaseLLMClient):
         primer mensaje es ``assistant``, se envía tal cual y la API decidirá.
 
         ``ModelConfig.temperature`` no se envía (ver la documentación de la
-        clase). La respuesta puede incluir bloques de razonamiento; solo se
+        clase); si no es el valor por defecto, se emite un ``UserWarning`` al
+        llamar. La respuesta puede incluir bloques de razonamiento; solo se
         concatenan los bloques de tipo ``text``. Si no hay texto, retorna una
         cadena vacía. Si el modelo rechaza responder, retorna solo el mensaje
         controlado de ``REFUSAL_DETAIL`` (se descarta el texto parcial).
@@ -247,7 +278,10 @@ class AnthropicClient(BaseLLMClient):
         se entrega también el mensaje controlado de ``REFUSAL_DETAIL``.
 
         La validación de los mensajes ocurre al empezar a iterar (lanza
-        ``ValueError`` antes de contactar al proveedor). Si quien consume deja
+        ``ValueError`` antes de contactar al proveedor). Por ser un generador
+        asíncrono, el ``UserWarning`` por ``temperature`` no predeterminada
+        tampoco se emite al llamar a ``stream()``, sino al pedir el primer
+        fragmento (primer ``async for``/``__anext__``), y apunta a esa línea. Si quien consume deja
         de iterar antes de tiempo, al cerrarse el generador el ``async with``
         cierra el stream y la respuesta HTTP del SDK. Los fragmentos provienen
         del modelo y deben tratarse como no confiables.
