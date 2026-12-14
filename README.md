@@ -12,6 +12,7 @@ Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, de
 | `openai_client.py` | `OpenAIClient`: implementación con `AsyncOpenAI` (Chat Completions). |
 | `anthropic_client.py` | `AnthropicClient`: implementación con `AsyncAnthropic` (Messages). |
 | `schemas.py` | Modelos Pydantic `ChatMessage` y `ModelConfig`. |
+| `experimento_temperature.py` | Experimento manual (llamadas reales) que compara valores de `temperature`; ver [Experimento: temperature](#experimento-temperature). |
 | `requirements.txt` | Dependencias: `openai`, `anthropic`, `pydantic`, `python-dotenv`. |
 | `.env.example` | Plantilla de variables de entorno. |
 | `requirements-dev.txt` | Dependencias de desarrollo: las de `requirements.txt` más `pytest` y `ruff`. |
@@ -161,7 +162,35 @@ async def demo() -> None:
 asyncio.run(demo())
 ```
 
-`ModelConfig` valida `temperature` entre 0 y 2 (por defecto 0.7), `max_tokens` mayor que 0 (por defecto 1024) y `model` no vacío. `ChatMessage` acepta los roles `system`, `user` y `assistant` y rechaza contenido vacío. Los mensajes inválidos lanzan `ValueError` antes de contactar al proveedor.
+`ModelConfig` valida `temperature` entre 0 y 2 (por defecto 0.7, ver [Experimento: temperature](#experimento-temperature)), `max_tokens` mayor que 0 (por defecto 1024) y `model` no vacío. `ChatMessage` acepta los roles `system`, `user` y `assistant` y rechaza contenido vacío. Los mensajes inválidos lanzan `ValueError` antes de contactar al proveedor.
+
+## Experimento: temperature
+
+`experimento_temperature.py` envía el mismo prompt (una pregunta factual, "¿cuál es la capital de Australia?", y una tarea creativa, inventar y explicar el nombre de una cafetería en esa ciudad) al `OpenAIClient` con `temperature` 0.0, 0.3, 0.7, 1.0, 1.5 y 2.0, repitiendo cada llamada para ver si las respuestas cambian. Solo usa OpenAI: `AnthropicClient` no envía `temperature` (ver [Diseño](#diseño)). Hace llamadas reales y pagas (6 × repeticiones) y se detiene en el primer error para no gastar de más:
+
+```bash
+python experimento_temperature.py                                   # 2 repeticiones, max_tokens=250
+python experimento_temperature.py --repeticiones 3 --model gpt-5.4-mini --salida /tmp/temperature.json
+```
+
+`--salida` guarda las respuestas completas en JSON (conviene fuera del repositorio). Los tests solo prueban el script con el proveedor simulado.
+
+Resultado del 2026-12-14 con `gpt-5.4-mini` (12 llamadas, 2 repeticiones, `max_tokens=250`):
+
+| temperature | ¿repeticiones idénticas? | longitud media (palabras / caracteres) | observaciones |
+|---|---|---|---|
+| 0.0 | No por espacios; sí ignorando espacios y saltos de línea | 34.0 / 226.0 | Mismo texto y mismo nombre ("Bruma del Lago"); solo cambia un salto de línea. |
+| 0.3 | No | 30.0 / 190.5 | Mismo nombre, explicación redactada distinto. |
+| 0.7 | No | 37.0 / 222.5 | Dos nombres distintos ("Brújula del Lago", "Brújula del Sur"); coherente. |
+| 1.0 | No | 33.5 / 208.5 | Dos nombres distintos; coherente. |
+| 1.5 | No | 34.0 / 209.0 | Dos nombres distintos ("Eucalipto en Taza"); coherente. |
+| 2.0 | No | 35.5 / 217.0 | Dos nombres distintos; sigue coherente y en español, sin texto sin sentido. |
+
+En todas las temperaturas las 12 respuestas dieron el dato correcto (Canberra), respetaron el formato de dos frases y tuvieron un largo parecido. El modelo aceptó todos los valores sin error. Lo que cambia con la temperatura es la parte creativa: con 0.0–0.3 se repite la misma idea, desde 0.7 aparecen nombres distintos.
+
+**Decisión: se mantiene `temperature=0.7` por defecto.** En esta muestra no hubo pérdida de calidad en ningún valor, así que los datos no justifican cambiar el comportamiento actual; 0.7 es el valor más bajo probado que ya da variedad en la parte creativa, y sigue lejos de los valores altos (1.5–2.0), que en otros modelos suelen degradar la coherencia. Para tareas que necesitan respuestas estables (extracción, clasificación, tests manuales) conviene pasar `ModelConfig(temperature=0.0)` o `0.3`, sabiendo que ni 0.0 garantiza un texto idéntico byte a byte.
+
+Limitaciones: es una muestra muy chica (n=2 por valor, un solo prompt y un solo modelo), la generación no es determinista y los resultados pueden cambiar con otra versión del modelo; no es una evaluación de calidad, solo una observación orientativa.
 
 ## Tests y CI
 
