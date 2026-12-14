@@ -33,21 +33,33 @@ class OpenAIClient(BaseLLMClient):
         self,
         config: ModelConfig | None = None,
         api_key: str | None = None,
+        *,
+        max_retries: int | None = None,
+        timeout: float | None = None,
+        max_conversation_tokens: int | None = None,
     ) -> None:
         """Crea el cliente con la configuración por defecto y el SDK asíncrono.
 
         Si ``api_key`` es ``None``, el SDK toma la clave de la variable de
-        entorno ``OPENAI_API_KEY``. El SDK se configura con ``MAX_RETRIES``
-        reintentos automáticos y ``TIMEOUT`` segundos por intento. Lanza
-        ``ValueError`` si no hay ninguna clave disponible. Este constructor
-        no carga archivos ``.env`` ni registra la clave.
+        entorno ``OPENAI_API_KEY``. El SDK se configura con ``max_retries``
+        reintentos automáticos y ``timeout`` segundos por intento (por
+        defecto ``MAX_RETRIES`` y ``TIMEOUT``). ``max_conversation_tokens``
+        es el límite opcional de tokens de la conversación (ver
+        ``BaseLLMClient``). Lanza ``ValueError`` si algún valor no es válido o
+        si no hay ninguna clave disponible. Este constructor no carga
+        archivos ``.env`` ni registra la clave.
         """
-        super().__init__(config)
+        super().__init__(
+            config,
+            max_retries=max_retries,
+            timeout=timeout,
+            max_conversation_tokens=max_conversation_tokens,
+        )
         try:
             self._client = AsyncOpenAI(
                 api_key=api_key,
-                max_retries=self.MAX_RETRIES,
-                timeout=self.TIMEOUT,
+                max_retries=self.max_retries,
+                timeout=self.timeout,
             )
         except openai.OpenAIError as exc:
             raise ValueError(
@@ -126,8 +138,15 @@ class OpenAIClient(BaseLLMClient):
         supera ``MAX_TOTAL_WAIT`` segundos, también devuelve un mensaje
         controlado. El texto devuelto proviene del modelo y debe tratarse
         como no confiable por quien lo consuma.
+
+        Si ya se alcanzó ``max_conversation_tokens``, devuelve el mensaje
+        controlado de ``TOKEN_LIMIT_DETAIL`` sin contactar al proveedor. Una
+        respuesta correcta suma ``usage.prompt_tokens`` y
+        ``usage.completion_tokens`` a ``tokens_used``.
         """
         request = self._build_request(messages, config)
+        if (limit_error := self._token_limit_error()) is not None:
+            return limit_error
         try:
             async with asyncio.timeout(self.MAX_TOTAL_WAIT):
                 response = await self._client.chat.completions.create(**request)
@@ -135,6 +154,7 @@ class OpenAIClient(BaseLLMClient):
             return self._error_message(self.TOTAL_TIMEOUT_DETAIL)
         except openai.OpenAIError as exc:
             return self._api_error_message(exc)
+        self._add_usage_from(getattr(response, "usage", None))
         return response.choices[0].message.content or ""
 
     async def stream(
@@ -146,8 +166,10 @@ class OpenAIClient(BaseLLMClient):
 
         Es un generador asíncrono: pide la respuesta con ``stream=True`` y
         recorre con ``async for`` los fragmentos (chunks) del SDK, haciendo
-        ``yield`` del texto de cada uno. Se omiten los fragmentos sin
-        ``choices`` (por ejemplo, uno final con el uso de tokens) y los que no
+        ``yield`` del texto de cada uno. Se pide el uso de tokens con
+        ``stream_options={"include_usage": True}``: llega en un fragmento
+        final sin ``choices``, que no entrega texto pero se suma a
+        ``tokens_used`` al terminar el stream. Se omiten los fragmentos que no
         traen texto. Usa los mismos parámetros que ``generate()``, así que
         unir todos los fragmentos da el mismo texto completo.
 
@@ -166,17 +188,27 @@ class OpenAIClient(BaseLLMClient):
         de iterar antes de tiempo, al cerrarse el generador se cierra también
         la respuesta HTTP del SDK. Los fragmentos provienen del modelo y deben
         tratarse como no confiables.
+
+        Si ya se alcanzó ``max_conversation_tokens``, entrega solo el mensaje
+        controlado de ``TOKEN_LIMIT_DETAIL`` sin contactar al proveedor. El
+        uso se suma solo si el stream termina sin error.
         """
         request = self._build_request(messages, config)
+        if (limit_error := self._token_limit_error()) is not None:
+            yield limit_error
+            return
         sent_text = False
+        usage = None
         try:
             async with asyncio.timeout(self.MAX_TOTAL_WAIT) as deadline:
                 response_stream = await self._client.chat.completions.create(
-                    **request, stream=True
+                    **request, stream=True, stream_options={"include_usage": True}
                 )
                 deadline.reschedule(None)  # Stream abierto: sin tope total.
                 async with response_stream:
                     async for chunk in response_stream:
+                        if getattr(chunk, "usage", None) is not None:
+                            usage = chunk.usage
                         if not chunk.choices:
                             continue
                         text = chunk.choices[0].delta.content
@@ -188,3 +220,15 @@ class OpenAIClient(BaseLLMClient):
             yield f"\n{message}" if sent_text else message
         except openai.OpenAIError as exc:
             yield self._api_error_message(exc, after_text=sent_text)
+            return
+        self._add_usage_from(usage)
+
+    def _add_usage_from(self, usage: object) -> None:
+        """Suma a ``tokens_used`` el uso informado por OpenAI (``CompletionUsage``).
+
+        Si ``usage`` es ``None`` o le faltan campos, esa respuesta suma 0.
+        """
+        self._add_usage(
+            getattr(usage, "prompt_tokens", None),
+            getattr(usage, "completion_tokens", None),
+        )

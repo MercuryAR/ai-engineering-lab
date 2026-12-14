@@ -52,6 +52,11 @@ cp .env.example .env
 | `LLM_PROVIDER` | Sí, salvo que se use `--provider` | Proveedor a usar: `openai` o `anthropic` (no distingue mayúsculas). |
 | `OPENAI_API_KEY` | Solo con `openai` | API key de OpenAI; la lee el SDK desde el entorno. |
 | `ANTHROPIC_API_KEY` | Solo con `anthropic` | API key de Anthropic; la lee el SDK desde el entorno. |
+| `LLM_MAX_RETRIES` | No (por defecto `3`) | Reintentos automáticos del SDK ante errores transitorios: entero de `0` a `10`. |
+| `LLM_TIMEOUT` | No (por defecto `60`) | Tiempo de espera por operación de red, en segundos: número mayor que `0` y hasta `120`. |
+| `LLM_MAX_CONVERSATION_TOKENS` | No (por defecto sin límite) | Límite de tokens (entrada + salida) por conversación: entero mayor que `0`. Ver [Límite de tokens y reintentos](#límite-de-tokens-y-reintentos). |
+
+Las variables opcionales vacías o sin definir usan el valor por defecto. Un valor inválido (por ejemplo `LLM_TIMEOUT=abc`) es un error de configuración: `AsyncLLMManager` lanza `ValueError` con el nombre de la variable y el valor recibido, y `main.py` termina con código `1`.
 
 El `.env` se carga con `load_dotenv()` sin sobrescribir: si una variable ya está definida en el entorno de la terminal, ese valor tiene prioridad sobre el del `.env`.
 
@@ -85,7 +90,7 @@ Códigos de salida:
 | Código | Significado |
 |---|---|
 | `0` | Ambos modos devolvieron texto sin error. |
-| `1` | Error de configuración (falta o es inválido el proveedor, o falta la API key), o alguno de los modos devolvió un mensaje `[Error]` o una respuesta vacía. |
+| `1` | Error de configuración (falta o es inválido el proveedor, falta la API key o una variable opcional tiene un valor inválido), o alguno de los modos devolvió un mensaje `[Error]` o una respuesta vacía. |
 | `2` | Argumento de línea de comandos inválido (por ejemplo, `--provider` con un valor distinto de `openai` o `anthropic`). |
 
 ### Pruebas con claves reales
@@ -162,6 +167,16 @@ async def demo() -> None:
 asyncio.run(demo())
 ```
 
+Reintentos, tiempo de espera y límite de tokens se pueden pasar como argumentos (tienen prioridad sobre las variables de entorno), tanto al gestor como a cada cliente:
+
+```python
+manager = AsyncLLMManager(provider="openai", max_retries=5, timeout=30, max_conversation_tokens=20_000)
+client = manager.get_client()
+# ... llamadas a generate()/stream() ...
+print(client.tokens_used)   # tokens usados en esta conversación (entrada + salida)
+client.reset_usage()        # empieza otra conversación con el mismo cliente
+```
+
 `ModelConfig` valida `temperature` entre 0 y 2 (por defecto 0.7, ver [Experimento: temperature](#experimento-temperature)), `max_tokens` mayor que 0 (por defecto 1024) y `model` no vacío. `ChatMessage` acepta los roles `system`, `user` y `assistant` y rechaza contenido vacío. Los mensajes inválidos lanzan `ValueError` antes de contactar al proveedor.
 
 ## Experimento: temperature
@@ -212,8 +227,8 @@ En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`
 - **Asincronía**: se usan los SDK asíncronos (`AsyncOpenAI`, `AsyncAnthropic`) con `await`, sin llamadas bloqueantes.
 - **Streaming**: `stream()` es un generador asíncrono (`yield`) que se consume con `async for`.
 - **Errores controlados**: los errores de la API se devuelven como texto `"[Error] <Proveedor>: <detalle>"` (`BaseLLMClient.ERROR_PREFIX`); en streaming llegan como último fragmento.
-- **Reintentos**: el SDK reintenta hasta `MAX_RETRIES = 3` veces los errores de conexión, timeouts y HTTP 408, 409, 429 y 5xx.
-- **Tiempo de espera**: `TIMEOUT = 60` segundos por operación de red y `MAX_TOTAL_WAIT = 120` segundos por llamada incluidos los reintentos (en streaming, solo hasta abrir el stream).
+- **Reintentos**: el SDK reintenta hasta `MAX_RETRIES = 3` veces (configurable con `LLM_MAX_RETRIES` o `max_retries`) los errores de conexión, timeouts y HTTP 408, 409, 429 y 5xx.
+- **Tiempo de espera**: `TIMEOUT = 60` segundos por operación de red (configurable con `LLM_TIMEOUT` o `timeout`) y `MAX_TOTAL_WAIT = 120` segundos por llamada incluidos los reintentos (en streaming, solo hasta abrir el stream).
 - **Streams**: un stream que ya entregó texto no se reintenta; el texto recibido se conserva y el error se agrega en una línea nueva.
 - **OpenAI**: el límite de tokens se envía como `max_completion_tokens`.
 - **Anthropic**: los mensajes `system` se unen y se envían en el parámetro `system` de nivel superior.
@@ -225,6 +240,16 @@ En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`
   warnings.filterwarnings("ignore", message="Anthropic ignora", category=UserWarning)
   ```
 - **Anthropic**: siempre se envía `output_config={"effort": "low"}` para que el razonamiento no consuma el presupuesto de `max_tokens`; una negativa del modelo (`stop_reason == "refusal"`) se informa como mensaje controlado.
+
+### Límite de tokens y reintentos
+
+- **Reintentos configurables**: `max_retries` y `timeout` se pasan tal cual al SDK (`AsyncOpenAI`/`AsyncAnthropic`). Los valores por defecto no cambian (3 reintentos y 60 segundos). Los rangos son `0`–`10` reintentos y más de `0` hasta `MAX_TOTAL_WAIT` (120) segundos.
+- **Tope total fijo**: `MAX_TOTAL_WAIT` no crece con más reintentos ni con un `timeout` mayor; es el máximo que espera una llamada (o la apertura de un stream). Con muchos reintentos o un `timeout` alto, puede agotarse antes de terminar todos los intentos y se devuelve el mensaje controlado de tiempo agotado. Por eso `timeout` no puede superar ese tope.
+- **Fuera de alcance**: la espera entre reintentos (backoff exponencial) la decide cada SDK y no se configura; tampoco se agregan reintentos propios encima de los del SDK.
+- **Conversación**: no hay un objeto conversación; se considera conversación toda la vida de una instancia del cliente. `client.tokens_used` (solo lectura) acumula los tokens de entrada y de salida de cada respuesta correcta: en OpenAI, `usage.prompt_tokens + usage.completion_tokens` (en streaming se pide con `stream_options={"include_usage": True}`); en Anthropic, `usage.input_tokens + usage.output_tokens` (en streaming, los del mensaje final). `client.reset_usage()` pone la cuenta en cero.
+- **Límite**: con `max_conversation_tokens` (o `LLM_MAX_CONVERSATION_TOKENS`), cuando `tokens_used` llega al límite las llamadas siguientes no contactan al proveedor y devuelven `"[Error] <Proveedor>: límite de tokens de la conversación alcanzado (usados X de Y). Usa reset_usage() para empezar otra."` (en `stream()`, como único fragmento). Sin límite, no se bloquea nunca.
+- **Limitaciones**: el límite se revisa antes de cada llamada y no durante la respuesta, así que la última llamada permitida puede superarlo (para acotar cada respuesta, usar `ModelConfig.max_tokens`). Las llamadas que fallan, los streams que se cortan o que se dejan de iterar antes del final y las respuestas sin uso informado suman 0, aunque el proveedor pueda haber cobrado tokens. Los tokens de caché de Anthropic (`cache_*_input_tokens`) no se cuentan. Con llamadas concurrentes sobre el mismo cliente, varias pueden pasar la revisión antes de que alguna sume su uso. `main.py` usa un solo cliente para ambos modos, así que un límite bajo puede bloquear el modo streaming.
+- **Gestor**: `get_client()` reutiliza el cliente (y su cuenta de tokens); si se cambia de proveedor, el cliente nuevo empieza en cero.
 
 ## Seguridad
 
