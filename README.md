@@ -148,6 +148,7 @@ En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`
 
 - **Validación**: `ChatMessage` (inmutable, sin campos extra) y `ModelConfig` (con `validate_assignment`) son modelos Pydantic v2.
 - **Interfaz común**: `BaseLLMClient` es una clase abstracta (ABC) con `generate()` y `stream()`; `AsyncLLMManager.PROVIDERS` mapea cada nombre a su clase.
+- **Proveedor no soportado**: si el proveedor falta, está vacío o no está en `PROVIDERS`, `AsyncLLMManager` lanza `UnsupportedProviderError` (subclase de `ValueError`, con los atributos `provider` y `supported`); el mensaje incluye el valor recibido y las opciones válidas. `get_client()` vuelve a validar `provider` si se cambió después de crear el gestor y, si cambió a otro proveedor válido, crea un cliente nuevo.
 - **Asincronía**: se usan los SDK asíncronos (`AsyncOpenAI`, `AsyncAnthropic`) con `await`, sin llamadas bloqueantes.
 - **Streaming**: `stream()` es un generador asíncrono (`yield`) que se consume con `async for`.
 - **Errores controlados**: los errores de la API se devuelven como texto `"[Error] <Proveedor>: <detalle>"` (`BaseLLMClient.ERROR_PREFIX`); en streaming llegan como último fragmento.
