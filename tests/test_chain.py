@@ -225,7 +225,7 @@ def test_chain_rejects_truncated_response(fake_chat_model, provider, content):
         ("{secreto", None),
         ("", None),
         ("null", None),
-        (json.dumps({**DATA, "tecnologias": []}), "tecnologias"),
+        (json.dumps({**DATA, "tecnologias": []}), "debe haber al menos una tecnología"),
         (json.dumps({**DATA, "nivel_de_criticidad": "secreto"}), "nivel_de_criticidad"),
         (json.dumps({"tecnologias": ["secreto"]}), "resumen_tecnico"),
     ],
