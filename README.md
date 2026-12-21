@@ -11,7 +11,7 @@ Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, de
 | `base_client.py` | `BaseLLMClient`: clase base abstracta, política de reintentos, tiempos de espera y formato de errores. |
 | `openai_client.py` | `OpenAIClient`: implementación con `AsyncOpenAI` (Chat Completions). |
 | `anthropic_client.py` | `AnthropicClient`: implementación con `AsyncAnthropic` (Messages). |
-| `schemas.py` | Modelos Pydantic `ChatMessage` y `ModelConfig`. |
+| `schemas.py` | Modelos Pydantic: `ChatMessage` y `ModelConfig` (Módulo 1), `ExtraccionTecnica` y `NivelCriticidad` (Módulo 2). |
 | `experimento_temperature.py` | Experimento manual (llamadas reales) que compara valores de `temperature`; ver [Experimento: temperature](#experimento-temperature). |
 | `requirements.txt` | Dependencias: `openai`, `anthropic`, `pydantic`, `python-dotenv`, `langchain-core`, `langchain-openai`, `langchain-anthropic`. |
 | `.env.example` | Plantilla de variables de entorno. |
