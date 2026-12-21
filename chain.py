@@ -4,17 +4,24 @@
 un texto. ``create_chat_model()`` crea el modelo de chat de LangChain (``ChatOpenAI`` o
 ``ChatAnthropic``) reutilizando la configuración del Módulo 1: el proveedor,
 los reintentos y el tiempo de espera los resuelve ``AsyncLLMManager``, y el
-modelo por defecto es el de cada cliente. Importar este módulo no lee el
+modelo por defecto es el de cada cliente. ``build_chain()`` une ambos con la
+salida estructurada y devuelve un ``ExtraccionTecnica`` válido o lanza un
+``ExtractionError``. Importar este módulo no lee el
 ``.env``, no crea clientes ni realiza llamadas de red.
 """
 
 import os
 import warnings
+from typing import Any, NoReturn
 
+import openai
 from langchain_anthropic import ChatAnthropic
+from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_openai import ChatOpenAI
+from pydantic import ValidationError
 
 from anthropic_client import AnthropicClient
 from llm_manager import AsyncLLMManager
@@ -130,3 +137,119 @@ def _require_api_key(name: str, provider_name: str) -> None:
     """
     if not (os.getenv(name) or "").strip():
         raise ValueError(f"Falta la API key de {provider_name}: define {name} en el .env")
+
+
+# --- Cadena de extracción ----------------------------------------------------
+
+
+class ExtractionError(Exception):
+    """El modelo respondió, pero no se obtuvo un ``ExtraccionTecnica`` válido.
+
+    Los mensajes no incluyen el texto de entrada ni la respuesta del modelo; el
+    error original queda en ``__cause__``.
+    """
+
+
+class IncompleteResponseError(ExtractionError):
+    """La respuesta se cortó antes de terminar (por ejemplo, por falta de tokens)."""
+
+
+class InvalidFormatError(ExtractionError):
+    """La respuesta no es un JSON válido o no cumple el esquema."""
+
+
+class RefusedResponseError(ExtractionError):
+    """El modelo se negó a responder o el proveedor filtró la respuesta."""
+
+
+COMPLETE_REASONS = frozenset({"stop", "end_turn"})
+"""Motivos de corte de una respuesta completa (OpenAI y Anthropic)."""
+
+REFUSED_REASONS = frozenset({"content_filter", "refusal"})
+"""Motivos de corte de una respuesta filtrada o rechazada (OpenAI y Anthropic)."""
+
+
+def build_chain(model: BaseChatModel | None = None) -> Runnable[dict[str, Any], ExtraccionTecnica]:
+    """Compone la cadena LCEL: prompt, modelo con salida estructurada y validación.
+
+    Recibe ``{"texto": ...}`` y devuelve un ``ExtraccionTecnica`` válido, o
+    lanza una subclase de ``ExtractionError``. Los errores de la API (red, rate
+    limit, API key...) se propagan sin cambios. ``model`` en ``None`` usa
+    ``create_chat_model()``.
+
+    - ``method="json_schema"``: con el modelo de Claude por defecto, el método
+      predeterminado no garantiza que la respuesta respete el esquema.
+    - ``include_raw=True``: conserva el mensaje original para revisar el motivo
+      de corte antes de aceptar el objeto.
+    - ``with_fallbacks``: el SDK de OpenAI valida la respuesta por su cuenta y
+      lanza sus propias excepciones antes de llegar a ``_check_response``; aquí
+      se convierten en las de este módulo. No hace otra llamada al modelo.
+    """
+    if model is None:
+        model = create_chat_model()
+    extraction = EXTRACTION_PROMPT | model.with_structured_output(
+        ExtraccionTecnica, method="json_schema", include_raw=True
+    )
+    return extraction.with_fallbacks(
+        [RunnableLambda(_raise_extraction_error)],
+        exceptions_to_handle=(
+            openai.LengthFinishReasonError,
+            openai.ContentFilterFinishReasonError,
+            ValidationError,
+        ),
+        exception_key="error",
+    ) | RunnableLambda(_check_response)
+
+
+def _raise_extraction_error(inputs: dict[str, Any]) -> NoReturn:
+    """Convierte la excepción del SDK de OpenAI en un ``ExtractionError``."""
+    error = inputs["error"]
+    if isinstance(error, openai.LengthFinishReasonError):
+        raise _incomplete("length") from error
+    if isinstance(error, openai.ContentFilterFinishReasonError):
+        raise _refused("content_filter") from error
+    raise _invalid_format(error) from error
+
+
+def _check_response(result: dict[str, Any]) -> ExtraccionTecnica:
+    """Acepta el objeto solo si la respuesta está completa y cumple el esquema.
+
+    Revisa primero el motivo de corte: una respuesta cortada puede contener,
+    por casualidad, un JSON que valida.
+    """
+    metadata = result["raw"].response_metadata
+    reason = metadata.get("finish_reason") or metadata.get("stop_reason")
+    error = result["parsing_error"]
+    if reason in REFUSED_REASONS or isinstance(error, ModelRefusalError):
+        raise _refused(reason) from error
+    if reason not in COMPLETE_REASONS:
+        raise _incomplete(reason) from error
+    if error is not None or not isinstance(result["parsed"], ExtraccionTecnica):
+        raise _invalid_format(error) from error
+    return result["parsed"]
+
+
+def _incomplete(reason: str | None) -> IncompleteResponseError:
+    return IncompleteResponseError(
+        f"La respuesta del modelo está incompleta (motivo de corte: {reason})."
+    )
+
+
+def _refused(reason: str | None) -> RefusedResponseError:
+    return RefusedResponseError(
+        f"El modelo o el proveedor rechazó la solicitud (motivo de corte: {reason})."
+    )
+
+
+def _invalid_format(error: BaseException | None) -> InvalidFormatError:
+    """Arma el error de formato con los campos que fallaron, sin los valores recibidos."""
+    detail = "no es un JSON con el formato esperado"
+    while error is not None:
+        if isinstance(error, ValidationError):
+            detail = "; ".join(
+                f"{'.'.join(map(str, item['loc'])) or 'respuesta'}: {item['type']}"
+                for item in error.errors(include_url=False, include_input=False)
+            )
+            break
+        error = error.__cause__
+    return InvalidFormatError(f"La respuesta del modelo no cumple el esquema ({detail}).")

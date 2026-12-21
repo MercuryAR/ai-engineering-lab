@@ -1,14 +1,26 @@
-"""Tests de ``chain.py`` sin red: modelo de chat de LangChain y prompt de extracción."""
+"""Tests de ``chain.py`` sin red: modelo de chat, prompt y cadena de extracción."""
 
+import asyncio
+import json
 import subprocess
 import sys
 
+import anthropic
+import openai
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_openai import ChatOpenAI
 
 from anthropic_client import AnthropicClient
-from chain import EXTRACTION_PROMPT, FORMAT_INSTRUCTIONS, create_chat_model
+from chain import (
+    EXTRACTION_PROMPT,
+    FORMAT_INSTRUCTIONS,
+    IncompleteResponseError,
+    InvalidFormatError,
+    RefusedResponseError,
+    build_chain,
+    create_chat_model,
+)
 from llm_manager import UnsupportedProviderError
 from openai_client import OpenAIClient
 from schemas import ExtraccionTecnica, ModelConfig, NivelCriticidad
@@ -157,3 +169,92 @@ def test_prompt_format_instructions_can_be_replaced():
 def test_prompt_requires_the_text():
     with pytest.raises(KeyError, match="texto"):
         EXTRACTION_PROMPT.invoke({})
+
+
+# --- Cadena de extracción ----------------------------------------------------
+
+DATA = {
+    "tecnologias": ["FastAPI", "Redis"],
+    "nivel_de_criticidad": "alta",
+    "resumen_tecnico": "API con caché en Redis.",
+}
+VALID = json.dumps(DATA)
+TRUNCATED = {"openai": "length", "anthropic": "max_tokens"}
+
+
+def _run_chain(model, text="Redis no responde"):
+    return asyncio.run(build_chain(model).ainvoke({"texto": text}))
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_chain_returns_validated_object(fake_chat_model, provider):
+    model, requests = fake_chat_model(provider, {"content": VALID})
+    result = _run_chain(model)
+    assert isinstance(result, ExtraccionTecnica)
+    assert result.model_dump(mode="json") == DATA
+    assert len(requests) == 1
+    # Se pide salida estructurada nativa y se envía el texto.
+    body = requests[0]
+    sent_format = (
+        body["response_format"] if provider == "openai" else body["output_config"]["format"]
+    )
+    assert sent_format["type"] == "json_schema"
+    assert "Redis no responde" in json.dumps(body["messages"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("content", [VALID[:30], VALID], ids=["json-cortado", "json-valido"])
+def test_chain_rejects_truncated_response(fake_chat_model, provider, content):
+    reason = TRUNCATED[provider]
+    model, requests = fake_chat_model(provider, {"content": content, "reason": reason})
+    with pytest.raises(IncompleteResponseError, match=reason):
+        _run_chain(model)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize(
+    ("content", "detail"),
+    [
+        ("{secreto", None),
+        ("", None),
+        ("null", None),
+        (json.dumps({**DATA, "tecnologias": []}), "tecnologias"),
+        (json.dumps({**DATA, "nivel_de_criticidad": "secreto"}), "nivel_de_criticidad"),
+        (json.dumps({"tecnologias": ["secreto"]}), "resumen_tecnico"),
+    ],
+    ids=["no-json", "vacia", "null", "sin-tecnologias", "nivel-invalido", "campos-faltantes"],
+)
+def test_chain_rejects_invalid_format(fake_chat_model, provider, content, detail):
+    model, _ = fake_chat_model(provider, {"content": content})
+    with pytest.raises(InvalidFormatError) as excinfo:
+        _run_chain(model)
+    message = str(excinfo.value)
+    assert "secreto" not in message  # No se filtran los valores recibidos.
+    assert detail is None or detail in message
+
+
+@pytest.mark.parametrize(
+    ("provider", "response"),
+    [
+        ("openai", {"content": None, "refusal": "No puedo ayudar."}),
+        ("openai", {"content": "", "reason": "content_filter"}),
+        ("anthropic", {"content": "No puedo ayudar.", "reason": "refusal"}),
+    ],
+    ids=["openai-negativa", "openai-filtro", "anthropic-negativa"],
+)
+def test_chain_reports_refusal(fake_chat_model, provider, response):
+    model, requests = fake_chat_model(provider, response)
+    with pytest.raises(RefusedResponseError):
+        _run_chain(model)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("provider", "error"),
+    [("openai", openai.AuthenticationError), ("anthropic", anthropic.AuthenticationError)],
+)
+def test_chain_propagates_api_errors(fake_chat_model, provider, error):
+    model, _ = fake_chat_model(provider, {"status": 401})
+    with pytest.raises(error):
+        _run_chain(model)
