@@ -14,6 +14,7 @@ import pytest
 
 import llm_manager
 from anthropic_client import AnthropicClient
+from chain import create_chat_model
 from openai_client import OpenAIClient
 from schemas import ChatMessage
 
@@ -195,5 +196,68 @@ def fake_provider():
         # with_options() es la API pública del SDK para cambiar el cliente HTTP.
         client._client = client._client.with_options(http_client=http_client, max_retries=0)
         return client, requests
+
+    return factory
+
+
+# --- Modelos de chat de LangChain simulados ----------------------------------
+
+
+def _structured_response(provider, content, reason, refusal):
+    """Respuesta completa (sin streaming) con el motivo de corte indicado."""
+    if provider == "openai":
+        return {
+            "id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "m",
+            "choices": [{
+                "index": 0, "finish_reason": reason or "stop",
+                "message": {"role": "assistant", "content": content, "refusal": refusal},
+            }],
+            "usage": _openai_usage(DEFAULT_USAGE),
+        }
+    return {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+        "content": [{"type": "text", "text": content}] if content else [],
+        "stop_reason": reason or "end_turn", "stop_sequence": None,
+        "usage": {"input_tokens": DEFAULT_USAGE[0], "output_tokens": DEFAULT_USAGE[1]},
+    }
+
+
+@pytest.fixture
+def fake_chat_model(monkeypatch):
+    """Fábrica de modelos reales de LangChain conectados a un proveedor simulado.
+
+    ``fake_chat_model(provider, *responses)`` devuelve ``(model, requests)``.
+    Cada respuesta es un diccionario con ``content`` y, opcionales, ``reason``
+    (motivo de corte), ``refusal`` (solo OpenAI) o ``status`` (error HTTP). Se
+    entregan en orden, una por solicitud; la última se repite.
+    """
+
+    def factory(provider, *responses):
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            response = responses[min(len(requests), len(responses)) - 1]
+            if "status" in response:
+                error = {"error": {"type": "x", "message": "error simulado"}}
+                return httpx2.Response(response["status"], json={"type": "error", **error})
+            body = _structured_response(
+                provider, response["content"], response.get("reason"), response.get("refusal")
+            )
+            return httpx2.Response(200, json=body)
+
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", DUMMY_KEY)
+        model = create_chat_model(provider)
+        options = {
+            "http_client": httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+            "max_retries": 0,
+        }
+        if provider == "openai":
+            model.root_async_client = model.root_async_client.with_options(**options)
+            model.async_client = model.root_async_client.chat.completions
+        else:
+            # ``_async_client`` es una propiedad en caché: se reemplaza su valor.
+            model.__dict__["_async_client"] = model._async_client.with_options(**options)
+        return model, requests
 
     return factory
