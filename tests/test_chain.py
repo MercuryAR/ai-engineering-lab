@@ -1,4 +1,4 @@
-"""Tests de ``chain.py`` sin red: configuración del modelo de chat de LangChain."""
+"""Tests de ``chain.py`` sin red: modelo de chat de LangChain y prompt de extracción."""
 
 import subprocess
 import sys
@@ -8,10 +8,10 @@ from langchain_anthropic import ChatAnthropic
 from langchain_openai import ChatOpenAI
 
 from anthropic_client import AnthropicClient
-from chain import create_chat_model
+from chain import EXTRACTION_PROMPT, FORMAT_INSTRUCTIONS, create_chat_model
 from llm_manager import UnsupportedProviderError
 from openai_client import OpenAIClient
-from schemas import ModelConfig
+from schemas import ExtraccionTecnica, ModelConfig, NivelCriticidad
 
 KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 CLASSES = {
@@ -116,3 +116,44 @@ def test_import_does_not_load_env_or_create_clients():
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+# --- Prompt de extracción ---------------------------------------------------
+
+
+def test_prompt_roles_and_variables():
+    assert EXTRACTION_PROMPT.input_variables == ["texto"]
+    assert set(EXTRACTION_PROMPT.partial_variables) == {"instrucciones_de_formato"}
+    system, human = EXTRACTION_PROMPT.invoke({"texto": "Redis no responde"}).to_messages()
+    assert (system.type, human.type) == ("system", "human")
+    assert human.content == "<texto>\nRedis no responde\n</texto>"
+    assert "Redis no responde" not in system.content
+
+
+def test_prompt_explains_every_level_and_field():
+    system = EXTRACTION_PROMPT.invoke({"texto": "x"}).to_messages()[0].content
+    assert FORMAT_INSTRUCTIONS in system
+    assert "{" not in system  # No quedó ninguna variable sin completar.
+    assert all(f"- {level}: " in system for level in NivelCriticidad)
+    assert all(f"- {field}: " in system for field in ExtraccionTecnica.model_fields)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['{"level": "ERROR", "db": {"host": "pg-1"}}', "{texto} {instrucciones_de_formato} {x}", "}{"],
+)
+def test_prompt_keeps_braces_in_the_text(text):
+    human = EXTRACTION_PROMPT.invoke({"texto": text}).to_messages()[1]
+    assert human.content == f"<texto>\n{text}\n</texto>"
+
+
+def test_prompt_format_instructions_can_be_replaced():
+    messages = EXTRACTION_PROMPT.invoke(
+        {"texto": "x", "instrucciones_de_formato": "Otro formato"}
+    ).to_messages()
+    assert messages[0].content.endswith("Otro formato")
+
+
+def test_prompt_requires_the_text():
+    with pytest.raises(KeyError, match="texto"):
+        EXTRACTION_PROMPT.invoke({})
