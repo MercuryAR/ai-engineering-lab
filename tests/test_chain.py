@@ -15,6 +15,7 @@ from anthropic_client import AnthropicClient
 from chain import (
     EXTRACTION_PROMPT,
     FORMAT_INSTRUCTIONS,
+    MAX_ATTEMPTS,
     IncompleteResponseError,
     InvalidFormatError,
     RefusedResponseError,
@@ -209,7 +210,7 @@ def test_chain_rejects_truncated_response(fake_chat_model, provider, content):
     model, requests = fake_chat_model(provider, {"content": content, "reason": reason})
     with pytest.raises(IncompleteResponseError, match=reason):
         _run_chain(model)
-    assert len(requests) == 1
+    assert len(requests) == MAX_ATTEMPTS
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -226,9 +227,10 @@ def test_chain_rejects_truncated_response(fake_chat_model, provider, content):
     ids=["no-json", "vacia", "null", "sin-tecnologias", "nivel-invalido", "campos-faltantes"],
 )
 def test_chain_rejects_invalid_format(fake_chat_model, provider, content, detail):
-    model, _ = fake_chat_model(provider, {"content": content})
+    model, requests = fake_chat_model(provider, {"content": content})
     with pytest.raises(InvalidFormatError) as excinfo:
         _run_chain(model)
+    assert len(requests) == MAX_ATTEMPTS
     message = str(excinfo.value)
     assert "secreto" not in message  # No se filtran los valores recibidos.
     assert detail is None or detail in message
@@ -251,10 +253,44 @@ def test_chain_reports_refusal(fake_chat_model, provider, response):
 
 
 @pytest.mark.parametrize(
-    ("provider", "error"),
-    [("openai", openai.AuthenticationError), ("anthropic", anthropic.AuthenticationError)],
+    ("provider", "status", "error"),
+    [
+        ("openai", 401, openai.AuthenticationError),
+        ("openai", 400, openai.BadRequestError),
+        ("openai", 429, openai.RateLimitError),
+        ("anthropic", 401, anthropic.AuthenticationError),
+        ("anthropic", 400, anthropic.BadRequestError),
+        ("anthropic", 429, anthropic.RateLimitError),
+    ],
 )
-def test_chain_propagates_api_errors(fake_chat_model, provider, error):
-    model, _ = fake_chat_model(provider, {"status": 401})
+def test_chain_propagates_api_errors_without_retrying(
+    fake_chat_model, provider, status, error
+):
+    # El proveedor simulado tiene desactivados los reintentos del SDK.
+    model, requests = fake_chat_model(provider, {"status": status})
     with pytest.raises(error):
         _run_chain(model)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("failures", range(1, MAX_ATTEMPTS))
+def test_chain_recovers_after_bad_responses(fake_chat_model, provider, failures):
+    bad = [
+        {"content": "{no es json"},
+        {"content": VALID[:30], "reason": TRUNCATED[provider]},
+    ][:failures]
+    model, requests = fake_chat_model(provider, *bad, {"content": VALID})
+    assert _run_chain(model).model_dump(mode="json") == DATA
+    assert len(requests) == failures + 1
+
+
+def test_retry_stops_when_a_later_error_is_permanent(fake_chat_model):
+    model, requests = fake_chat_model("openai", {"content": "{no es json"}, {"status": 401})
+    with pytest.raises(openai.AuthenticationError):
+        _run_chain(model)
+    assert len(requests) == 2
+
+
+def test_at_least_one_retry_is_configured():
+    assert MAX_ATTEMPTS >= 2

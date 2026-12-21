@@ -14,7 +14,7 @@ Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, de
 | `anthropic_client.py` | `AnthropicClient`: implementación con `AsyncAnthropic` (Messages). |
 | `schemas.py` | Modelos Pydantic: `ChatMessage` y `ModelConfig` (Módulo 1), `ExtraccionTecnica` y `NivelCriticidad` (Módulo 2). |
 | `experimento_temperature.py` | Experimento manual (llamadas reales) que compara valores de `temperature`; ver [Experimento: temperature](#experimento-temperature). |
-| `chain.py` | Pipeline del Módulo 2 (en desarrollo): `create_chat_model()` crea el modelo de chat de LangChain con la configuración del Módulo 1, `EXTRACTION_PROMPT` es el prompt de extracción y `build_chain()` los une en la cadena LCEL con salida validada. |
+| `chain.py` | Pipeline del Módulo 2 (en desarrollo): `create_chat_model()` crea el modelo de chat de LangChain con la configuración del Módulo 1, `EXTRACTION_PROMPT` es el prompt de extracción y `build_chain()` los une en la cadena LCEL con salida validada y reintento automático. |
 | `requirements.txt` | Dependencias: `openai`, `anthropic`, `pydantic`, `python-dotenv`, `langchain-core`, `langchain-openai`, `langchain-anthropic`. |
 | `.env.example` | Plantilla de variables de entorno. |
 | `requirements-dev.txt` | Dependencias de desarrollo: las de `requirements.txt` más `pytest` y `ruff`. |
