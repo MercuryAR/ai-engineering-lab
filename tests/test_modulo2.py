@@ -15,6 +15,7 @@ DATA = {
 }
 VALID = {"content": json.dumps(DATA)}
 NO_TECH = {"content": json.dumps({**DATA, "tecnologias": []})}
+BAD_FORMAT = {"content": "{no es json"}
 PROVIDERS = ["openai", "anthropic"]
 
 
@@ -45,15 +46,21 @@ def test_prints_one_json_per_example(run_modulo2, provider):
 def test_rejected_stress_text_is_an_expected_result(run_modulo2):
     code, output, requests = run_modulo2("openai", VALID, VALID, NO_TECH)
     assert code == 0
-    assert len(requests) == 2 + chain.MAX_ATTEMPTS
+    assert len(requests) == 3  # No se reintenta.
     assert "Rechazado por el validador, como se esperaba" in output.out
 
 
 def test_rejected_normal_text_is_a_failure_but_continues(run_modulo2):
-    bad = [NO_TECH] * chain.MAX_ATTEMPTS
-    code, output, requests = run_modulo2("openai", *bad, VALID)
+    code, output, requests = run_modulo2("openai", NO_TECH, VALID)
     assert code == 1
-    assert len(requests) == chain.MAX_ATTEMPTS + 2  # Sigue con los otros textos.
+    assert len(requests) == 3  # Sigue con los otros textos.
+    assert output.err.count("[Error]") == 1
+
+
+def test_bad_format_is_a_failure_even_in_the_stress_text(run_modulo2):
+    code, output, requests = run_modulo2("openai", VALID, VALID, BAD_FORMAT)
+    assert code == 1
+    assert len(requests) == 2 + chain.MAX_ATTEMPTS
     assert output.err.count("[Error]") == 1
 
 

@@ -1,13 +1,13 @@
 # Cliente de LLM robusto y asíncrono
 
-Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, detrás de una interfaz común. Los mensajes y la configuración se validan con Pydantic, las respuestas se obtienen completas (`generate()`) o por fragmentos a medida que llegan (`stream()`), y los errores de la API (red, tiempo de espera, rate limit, cuota, API key inválida) se devuelven como mensajes controlados en lugar de cortar el programa. El script `main.py` valida ambos modos con la pregunta "¿Qué es la entropía?".
+Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, detrás de una interfaz común. Los mensajes y la configuración se validan con Pydantic, las respuestas se obtienen completas (`generate()`) o por fragmentos a medida que llegan (`stream()`), y los errores de la API (red, tiempo de espera, rate limit, cuota, API key inválida) se devuelven como mensajes controlados en lugar de cortar el programa. El script `modulo1.py` valida ambos modos con la pregunta "¿Qué es la entropía?".
 
 ## Estructura del proyecto
 
 | Archivo | Propósito |
 |---|---|
-| `main.py` | Script de validación: envía la pregunta en modo normal y en modo streaming. |
-| `modulo1.py` | Script del Módulo 1: hoy hace lo mismo que `main.py`, que más adelante ejecutará todos los módulos. |
+| `main.py` | Ejecuta todos los módulos completos, uno tras otro, y muestra un resumen. |
+| `modulo1.py` | Script del Módulo 1: envía una pregunta al cliente LLM en modo normal y en modo streaming. |
 | `modulo2.py` | Script del Módulo 2: ejecuta el pipeline de `chain.py` sobre tres textos de ejemplo (`python modulo2.py --provider openai`). |
 | `llm_manager.py` | `AsyncLLMManager`: elige y crea el cliente según el argumento `provider` o, si se omite, `LLM_PROVIDER`. |
 | `base_client.py` | `BaseLLMClient`: clase base abstracta, política de reintentos, tiempos de espera y formato de errores. |
@@ -59,7 +59,7 @@ cp .env.example .env
 | `LLM_TIMEOUT` | No (por defecto `60`) | Tiempo de espera por operación de red, en segundos: número mayor que `0` y hasta `120`. |
 | `LLM_MAX_CONVERSATION_TOKENS` | No (por defecto sin límite) | Límite de tokens (entrada + salida) por conversación: entero mayor que `0`. Ver [Límite de tokens y reintentos](#límite-de-tokens-y-reintentos). |
 
-Las variables opcionales vacías o sin definir usan el valor por defecto. Un valor inválido (por ejemplo `LLM_TIMEOUT=abc`) es un error de configuración: `AsyncLLMManager` lanza `ValueError` con el nombre de la variable y el valor recibido, y `main.py` termina con código `1`.
+Las variables opcionales vacías o sin definir usan el valor por defecto. Un valor inválido (por ejemplo `LLM_TIMEOUT=abc`) es un error de configuración: `AsyncLLMManager` lanza `ValueError` con el nombre de la variable y el valor recibido, y `modulo1.py` termina con código `1`.
 
 El `.env` se carga con `load_dotenv()` sin sobrescribir: si una variable ya está definida en el entorno de la terminal, ese valor tiene prioridad sobre el del `.env`.
 
@@ -70,8 +70,17 @@ El modelo no se configura por variable de entorno. Por defecto se usa `gpt-5.4-m
 Con el entorno virtual activado (así `python` es el de `.venv`):
 
 ```bash
-python main.py                        # usa LLM_PROVIDER del .env
-python main.py --provider anthropic   # --provider tiene prioridad sobre LLM_PROVIDER (no distingue mayúsculas)
+python main.py                        # todos los módulos, uno tras otro
+python main.py --provider anthropic   # el mismo proveedor para todos
+```
+
+`main.py` continúa con los demás módulos si uno falla, muestra un resumen al final y termina con código `0` si todos salieron bien o `1` si no. Cada módulo también se puede ejecutar por separado.
+
+### Módulo 1: cliente LLM
+
+```bash
+python modulo1.py                        # usa LLM_PROVIDER del .env
+python modulo1.py --provider anthropic   # --provider tiene prioridad sobre LLM_PROVIDER (no distingue mayúsculas)
 ```
 
 Formato de la salida (el texto de las respuestas es solo ilustrativo):
@@ -86,7 +95,7 @@ Pregunta: ¿Qué es la entropía?
 <la misma pregunta respondida fragmento a fragmento, de ejemplo>
 ```
 
-El texto del modelo y los encabezados `=== Modo ... ===` van a stdout; los mensajes de error van a stderr. Si la API falla, en lugar de la respuesta se escribe en stderr un mensaje como `[Error] OpenAI: API key inválida o revocada. Revisa OPENAI_API_KEY en el .env.` y el script continúa con el siguiente modo. En streaming, si el error llega después de parte del texto, ese texto queda en stdout y el error aparece en una línea aparte en stderr. Una respuesta vacía también se informa en stderr (`(El modelo no devolvió texto.)`). Por eso `python main.py > respuesta.txt` guarda solo la respuesta y los errores siguen viéndose en la terminal.
+El texto del modelo y los encabezados `=== Modo ... ===` van a stdout; los mensajes de error van a stderr. Si la API falla, en lugar de la respuesta se escribe en stderr un mensaje como `[Error] OpenAI: API key inválida o revocada. Revisa OPENAI_API_KEY en el .env.` y el script continúa con el siguiente modo. En streaming, si el error llega después de parte del texto, ese texto queda en stdout y el error aparece en una línea aparte en stderr. Una respuesta vacía también se informa en stderr (`(El modelo no devolvió texto.)`). Por eso `python modulo1.py > respuesta.txt` guarda solo la respuesta y los errores siguen viéndose en la terminal.
 
 Códigos de salida:
 
@@ -102,18 +111,18 @@ Prueba manual del 2026-12-14 con claves reales en el `.env`, con los modelos por
 
 | Caso | Comando | Código de salida | Dónde aparece el mensaje | Mensaje |
 |---|---|---|---|---|
-| OpenAI correcto | `python main.py --provider openai` | `0` | stdout | Respuesta en modo normal y en streaming |
-| Anthropic correcto | `python main.py --provider anthropic` | `0` | stdout | Respuesta en modo normal y en streaming |
-| Falta la API key (OpenAI) | `OPENAI_API_KEY= python main.py --provider openai` | `1` | stderr | `Error de configuración: Falta la API key de OpenAI: define OPENAI_API_KEY en el .env` |
-| Falta la API key (Anthropic) | `ANTHROPIC_API_KEY= python main.py --provider anthropic` | `1` | stderr | `Error de configuración: Falta la API key de Anthropic: define ANTHROPIC_API_KEY en el .env` |
-| API key inválida (OpenAI) | `OPENAI_API_KEY=sk-invalida-de-prueba python main.py --provider openai` | `1` | stderr | `[Error] OpenAI: API key inválida o revocada. Revisa OPENAI_API_KEY en el .env.` (en ambos modos) |
-| API key inválida (Anthropic) | `ANTHROPIC_API_KEY=sk-ant-invalida-de-prueba python main.py --provider anthropic` | `1` | stderr | `[Error] Anthropic: API key inválida o revocada. Revisa ANTHROPIC_API_KEY en el .env.` (en ambos modos) |
-| Proveedor inválido (argumento) | `python main.py --provider gemini` | `2` | stderr | `argument --provider: invalid choice: 'gemini' (choose from anthropic, openai)` |
-| Proveedor inválido (variable) | `LLM_PROVIDER=gemini python main.py` | `1` | stderr | `Error de configuración: Proveedor de LLM no válido: 'gemini'. ...` |
-| Sin red, simulado (OpenAI) | `HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 python main.py --provider openai` | `1` | stderr | `[Error] OpenAI: error de red: no se pudo conectar con el servicio. Revisa tu conexión.` (en ambos modos) |
-| Sin red, simulado (Anthropic) | `HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 python main.py --provider anthropic` | `1` | stderr | `[Error] Anthropic: error de red: no se pudo conectar con el servicio. Revisa tu conexión.` (en ambos modos) |
+| OpenAI correcto | `python modulo1.py --provider openai` | `0` | stdout | Respuesta en modo normal y en streaming |
+| Anthropic correcto | `python modulo1.py --provider anthropic` | `0` | stdout | Respuesta en modo normal y en streaming |
+| Falta la API key (OpenAI) | `OPENAI_API_KEY= python modulo1.py --provider openai` | `1` | stderr | `Error de configuración: Falta la API key de OpenAI: define OPENAI_API_KEY en el .env` |
+| Falta la API key (Anthropic) | `ANTHROPIC_API_KEY= python modulo1.py --provider anthropic` | `1` | stderr | `Error de configuración: Falta la API key de Anthropic: define ANTHROPIC_API_KEY en el .env` |
+| API key inválida (OpenAI) | `OPENAI_API_KEY=sk-invalida-de-prueba python modulo1.py --provider openai` | `1` | stderr | `[Error] OpenAI: API key inválida o revocada. Revisa OPENAI_API_KEY en el .env.` (en ambos modos) |
+| API key inválida (Anthropic) | `ANTHROPIC_API_KEY=sk-ant-invalida-de-prueba python modulo1.py --provider anthropic` | `1` | stderr | `[Error] Anthropic: API key inválida o revocada. Revisa ANTHROPIC_API_KEY en el .env.` (en ambos modos) |
+| Proveedor inválido (argumento) | `python modulo1.py --provider gemini` | `2` | stderr | `argument --provider: invalid choice: 'gemini' (choose from anthropic, openai)` |
+| Proveedor inválido (variable) | `LLM_PROVIDER=gemini python modulo1.py` | `1` | stderr | `Error de configuración: Proveedor de LLM no válido: 'gemini'. ...` |
+| Sin red, simulado (OpenAI) | `HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 python modulo1.py --provider openai` | `1` | stderr | `[Error] OpenAI: error de red: no se pudo conectar con el servicio. Revisa tu conexión.` (en ambos modos) |
+| Sin red, simulado (Anthropic) | `HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 python modulo1.py --provider anthropic` | `1` | stderr | `[Error] Anthropic: error de red: no se pudo conectar con el servicio. Revisa tu conexión.` (en ambos modos) |
 
-El caso "sin red" se simuló con un proxy local inexistente (los SDK respetan las variables de proxy del entorno), sin desconectar la máquina; tardó unos 7 segundos por los reintentos del SDK. En una primera corrida los errores de la API (`[Error] ...`) salían por stdout; se cambió `main.py` para que vayan a stderr en ambos modos (el texto del modelo sigue en stdout y los códigos de salida no cambian) y se repitieron con claves reales los casos correctos, de API key inválida y sin red, con los resultados de la tabla. El cambio también está cubierto por los tests de `tests/test_main.py` con un proveedor simulado.
+El caso "sin red" se simuló con un proxy local inexistente (los SDK respetan las variables de proxy del entorno), sin desconectar la máquina; tardó unos 7 segundos por los reintentos del SDK. En una primera corrida los errores de la API (`[Error] ...`) salían por stdout; se cambió el script (entonces `main.py`) para que vayan a stderr en ambos modos (el texto del modelo sigue en stdout y los códigos de salida no cambian) y se repitieron con claves reales los casos correctos, de API key inválida y sin red, con los resultados de la tabla. El cambio también está cubierto por los tests de `tests/test_modulo1.py` con un proveedor simulado.
 
 Extracto de la salida real (primeras líneas de cada respuesta en modo normal):
 
@@ -251,7 +260,7 @@ En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`
 - **Fuera de alcance**: la espera entre reintentos (backoff exponencial) la decide cada SDK y no se configura; tampoco se agregan reintentos propios encima de los del SDK.
 - **Conversación**: no hay un objeto conversación; se considera conversación toda la vida de una instancia del cliente. `client.tokens_used` (solo lectura) acumula los tokens de entrada y de salida de cada respuesta correcta: en OpenAI, `usage.prompt_tokens + usage.completion_tokens` (en streaming se pide con `stream_options={"include_usage": True}`); en Anthropic, `usage.input_tokens + usage.output_tokens` (en streaming, los del mensaje final). `client.reset_usage()` pone la cuenta en cero.
 - **Límite**: con `max_conversation_tokens` (o `LLM_MAX_CONVERSATION_TOKENS`), cuando `tokens_used` llega al límite las llamadas siguientes no contactan al proveedor y devuelven `"[Error] <Proveedor>: límite de tokens de la conversación alcanzado (usados X de Y). Usa reset_usage() para empezar otra."` (en `stream()`, como único fragmento). Sin límite, no se bloquea nunca.
-- **Limitaciones**: el límite se revisa antes de cada llamada y no durante la respuesta, así que la última llamada permitida puede superarlo (para acotar cada respuesta, usar `ModelConfig.max_tokens`). Las llamadas que fallan, los streams que se cortan o que se dejan de iterar antes del final y las respuestas sin uso informado suman 0, aunque el proveedor pueda haber cobrado tokens. Los tokens de caché de Anthropic (`cache_*_input_tokens`) no se cuentan. Con llamadas concurrentes sobre el mismo cliente, varias pueden pasar la revisión antes de que alguna sume su uso. `main.py` usa un solo cliente para ambos modos, así que un límite bajo puede bloquear el modo streaming.
+- **Limitaciones**: el límite se revisa antes de cada llamada y no durante la respuesta, así que la última llamada permitida puede superarlo (para acotar cada respuesta, usar `ModelConfig.max_tokens`). Las llamadas que fallan, los streams que se cortan o que se dejan de iterar antes del final y las respuestas sin uso informado suman 0, aunque el proveedor pueda haber cobrado tokens. Los tokens de caché de Anthropic (`cache_*_input_tokens`) no se cuentan. Con llamadas concurrentes sobre el mismo cliente, varias pueden pasar la revisión antes de que alguna sume su uso. `modulo1.py` usa un solo cliente para ambos modos, así que un límite bajo puede bloquear el modo streaming.
 - **Gestor**: `get_client()` reutiliza el cliente (y su cuenta de tokens); si se cambia de proveedor, el cliente nuevo empieza en cero.
 
 ## Seguridad

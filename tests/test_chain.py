@@ -21,6 +21,7 @@ from chain import (
     MAX_ATTEMPTS,
     IncompleteResponseError,
     InvalidFormatError,
+    NoTechnologiesError,
     ProviderError,
     RefusedResponseError,
     build_chain,
@@ -225,11 +226,15 @@ def test_chain_rejects_truncated_response(fake_chat_model, provider, content):
         ("{secreto", None),
         ("", None),
         ("null", None),
-        (json.dumps({**DATA, "tecnologias": []}), "debe haber al menos una tecnología"),
+        (json.dumps({**DATA, "tecnologias": [" "]}), "no pueden ser textos vacíos"),
+        (json.dumps({**DATA, "tecnologias": [], "resumen_tecnico": ""}), "resumen_tecnico"),
         (json.dumps({**DATA, "nivel_de_criticidad": "secreto"}), "nivel_de_criticidad"),
         (json.dumps({"tecnologias": ["secreto"]}), "resumen_tecnico"),
     ],
-    ids=["no-json", "vacia", "null", "sin-tecnologias", "nivel-invalido", "campos-faltantes"],
+    ids=[
+        "no-json", "vacia", "null", "tecnologia-vacia", "sin-tecnologias-ni-resumen",
+        "nivel-invalido", "campos-faltantes",
+    ],
 )
 def test_chain_rejects_invalid_format(fake_chat_model, provider, content, detail):
     model, requests = fake_chat_model(provider, {"content": content})
@@ -290,6 +295,15 @@ def test_chain_recovers_after_bad_responses(fake_chat_model, provider, failures)
     assert len(requests) == failures + 1
 
 
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_text_without_technologies_is_not_retried(fake_chat_model, provider):
+    content = json.dumps({**DATA, "tecnologias": []})
+    model, requests = fake_chat_model(provider, {"content": content}, {"content": VALID})
+    with pytest.raises(NoTechnologiesError, match="no nombra ninguna tecnología"):
+        _run_chain(model)
+    assert len(requests) == 1
+
+
 def test_retry_stops_when_a_later_error_is_permanent(fake_chat_model):
     model, requests = fake_chat_model("openai", {"content": "{no es json"}, {"status": 401})
     with pytest.raises(openai.AuthenticationError):
@@ -347,7 +361,7 @@ def test_process_text_success_logs(run_process_text, provider):
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_process_text_recovered_logs(run_process_text, provider):
-    bad = {"content": json.dumps({**DATA, "tecnologias": []})}
+    bad = {"content": json.dumps({**DATA, "tecnologias": [""]})}
     result, _, logs = run_process_text(provider, bad, {"content": VALID})
     assert isinstance(result, ExtraccionTecnica)
     assert _summary(logs) == [
