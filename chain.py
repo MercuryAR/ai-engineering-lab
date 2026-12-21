@@ -5,8 +5,8 @@ un texto. ``create_chat_model()`` crea el modelo de chat de LangChain (``ChatOpe
 ``ChatAnthropic``) reutilizando la configuración del Módulo 1: el proveedor,
 los reintentos y el tiempo de espera los resuelve ``AsyncLLMManager``, y el
 modelo por defecto es el de cada cliente. ``build_chain()`` une ambos con la
-salida estructurada y devuelve un ``ExtraccionTecnica`` válido o lanza un
-``ExtractionError``. Importar este módulo no lee el
+salida estructurada y el reintento automático, y devuelve un
+``ExtraccionTecnica`` válido o lanza un ``ExtractionError``. Importar este módulo no lee el
 ``.env``, no crea clientes ni realiza llamadas de red.
 """
 
@@ -20,6 +20,7 @@ from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable, RunnableLambda
+from langchain_core.runnables.retry import ExponentialJitterParams
 from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 
@@ -169,11 +170,27 @@ REFUSED_REASONS = frozenset({"content_filter", "refusal"})
 """Motivos de corte de una respuesta filtrada o rechazada (OpenAI y Anthropic)."""
 
 
+RETRYABLE_ERRORS = (IncompleteResponseError, InvalidFormatError)
+"""Errores que se reintentan: otra respuesta del modelo puede venir bien.
+
+No incluye ``RefusedResponseError`` ni los errores de la API: los transitorios
+(red, rate limit...) ya los reintenta el SDK (``LLM_MAX_RETRIES``) y los
+permanentes (API key inválida, solicitud inválida) fallarían igual.
+"""
+
+MAX_ATTEMPTS = 3
+"""Intentos en total ante ``RETRYABLE_ERRORS``: el primero y hasta dos reintentos."""
+
+RETRY_WAIT = ExponentialJitterParams(max=5.0, jitter=0.5)
+"""Espera entre intentos, en segundos: 1, 2, 4... hasta ``max``, más una parte aleatoria."""
+
+
 def build_chain(model: BaseChatModel | None = None) -> Runnable[dict[str, Any], ExtraccionTecnica]:
-    """Compone la cadena LCEL: prompt, modelo con salida estructurada y validación.
+    """Compone la cadena LCEL: prompt, modelo con salida estructurada, validación y reintento.
 
     Recibe ``{"texto": ...}`` y devuelve un ``ExtraccionTecnica`` válido, o
-    lanza una subclase de ``ExtractionError``. Los errores de la API (red, rate
+    lanza una subclase de ``ExtractionError`` si se agotan los ``MAX_ATTEMPTS``
+    intentos o si el error no se reintenta. Los errores de la API (red, rate
     limit, API key...) se propagan sin cambios. ``model`` en ``None`` usa
     ``create_chat_model()``.
 
@@ -184,13 +201,15 @@ def build_chain(model: BaseChatModel | None = None) -> Runnable[dict[str, Any], 
     - ``with_fallbacks``: el SDK de OpenAI valida la respuesta por su cuenta y
       lanza sus propias excepciones antes de llegar a ``_check_response``; aquí
       se convierten en las de este módulo. No hace otra llamada al modelo.
+    - ``with_retry``: envuelve también la validación, porque con
+      ``include_raw=True`` los errores de formato no se lanzan solos.
     """
     if model is None:
         model = create_chat_model()
     extraction = EXTRACTION_PROMPT | model.with_structured_output(
         ExtraccionTecnica, method="json_schema", include_raw=True
     )
-    return extraction.with_fallbacks(
+    validated = extraction.with_fallbacks(
         [RunnableLambda(_raise_extraction_error)],
         exceptions_to_handle=(
             openai.LengthFinishReasonError,
@@ -199,6 +218,12 @@ def build_chain(model: BaseChatModel | None = None) -> Runnable[dict[str, Any], 
         ),
         exception_key="error",
     ) | RunnableLambda(_check_response)
+    return validated.with_retry(
+        retry_if_exception_type=RETRYABLE_ERRORS,
+        stop_after_attempt=MAX_ATTEMPTS,
+        wait_exponential_jitter=True,
+        exponential_jitter_params=RETRY_WAIT,
+    )
 
 
 def _raise_extraction_error(inputs: dict[str, Any]) -> NoReturn:

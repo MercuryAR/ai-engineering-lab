@@ -12,9 +12,9 @@ import socket
 import httpx2
 import pytest
 
+import chain
 import llm_manager
 from anthropic_client import AnthropicClient
-from chain import create_chat_model
 from openai_client import OpenAIClient
 from schemas import ChatMessage
 
@@ -222,6 +222,12 @@ def _structured_response(provider, content, reason, refusal):
     }
 
 
+@pytest.fixture(autouse=True)
+def no_retry_wait(monkeypatch):
+    """Quita la espera entre reintentos de la cadena, para que los tests sean rápidos."""
+    monkeypatch.setattr(chain, "RETRY_WAIT", {"max": 0, "jitter": 0})
+
+
 @pytest.fixture
 def fake_chat_model(monkeypatch):
     """Fábrica de modelos reales de LangChain conectados a un proveedor simulado.
@@ -247,7 +253,7 @@ def fake_chat_model(monkeypatch):
             return httpx2.Response(200, json=body)
 
         monkeypatch.setenv(f"{provider.upper()}_API_KEY", DUMMY_KEY)
-        model = create_chat_model(provider)
+        model = chain.create_chat_model(provider)
         options = {
             "http_client": httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
             "max_retries": 0,
