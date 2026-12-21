@@ -7,6 +7,7 @@ Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, de
 | Archivo | Propósito |
 |---|---|
 | `main.py` | Script de validación: envía la pregunta en modo normal y en modo streaming. |
+| `modulo1.py` | Script del Módulo 1: hoy hace lo mismo que `main.py`, que más adelante ejecutará todos los módulos. |
 | `llm_manager.py` | `AsyncLLMManager`: elige y crea el cliente según el argumento `provider` o, si se omite, `LLM_PROVIDER`. |
 | `base_client.py` | `BaseLLMClient`: clase base abstracta, política de reintentos, tiempos de espera y formato de errores. |
 | `openai_client.py` | `OpenAIClient`: implementación con `AsyncOpenAI` (Chat Completions). |
