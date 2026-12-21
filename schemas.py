@@ -1,10 +1,12 @@
-"""Modelos de datos compartidos por los clientes LLM.
+"""Modelos de datos del proyecto.
 
-Define los mensajes del chat y la configuración de generación con Pydantic v2,
-de forma independiente del proveedor (OpenAI, Anthropic, etc.). Validar aquí
-evita trabajar con diccionarios anidados sin control.
+Define con Pydantic v2, de forma independiente del proveedor (OpenAI,
+Anthropic, etc.), los mensajes del chat y la configuración de generación
+(Módulo 1), y el objeto que devuelve el pipeline de extracción técnica
+(Módulo 2). Validar aquí evita trabajar con diccionarios anidados sin control.
 """
 
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -61,3 +63,62 @@ class ModelConfig(BaseModel):
         if value is not None and not value.strip():
             raise ValueError("el nombre del modelo no puede estar vacío")
         return value
+
+
+class NivelCriticidad(StrEnum):
+    """Niveles de criticidad que puede asignar el pipeline de extracción."""
+
+    BAJA = "baja"
+    MEDIA = "media"
+    ALTA = "alta"
+
+
+class ExtraccionTecnica(BaseModel):
+    """Información técnica extraída de un texto, como un log o una arquitectura."""
+
+    # La descripción de la clase y las de los campos se envían al modelo como
+    # parte del esquema: son instrucciones de extracción, no solo documentación.
+    model_config = ConfigDict(extra="forbid")
+
+    tecnologias: list[str] = Field(
+        min_length=1,
+        description=(
+            "Tecnologías nombradas en el texto (lenguajes, frameworks, bases de datos, "
+            "servicios), sin repetir. No incluir ninguna que el texto no mencione."
+        ),
+    )
+    nivel_de_criticidad: NivelCriticidad = Field(
+        description="Criticidad de la situación descrita: 'baja', 'media' o 'alta'.",
+    )
+    resumen_tecnico: str = Field(
+        description="Resumen técnico del texto en una o dos oraciones, en español.",
+    )
+
+    # Los textos vacíos se rechazan con validadores y no con ``min_length``,
+    # porque no todos los proveedores admiten ``minLength`` en el esquema.
+    @field_validator("tecnologias")
+    @classmethod
+    def tecnologias_not_blank(cls, value: list[str]) -> list[str]:
+        """Quita espacios sobrantes y rechaza nombres de tecnología vacíos."""
+        cleaned = [item.strip() for item in value]
+        if not all(cleaned):
+            raise ValueError("las tecnologías no pueden ser textos vacíos")
+        return cleaned
+
+    @field_validator("nivel_de_criticidad", mode="before")
+    @classmethod
+    def nivel_ignore_case(cls, value: object) -> object:
+        """Acepta el nivel sin distinguir mayúsculas (``"Alta"`` -> ``"alta"``).
+
+        Los proveedores no garantizan las mayúsculas de los valores de un enum.
+        """
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("resumen_tecnico")
+    @classmethod
+    def resumen_not_blank(cls, value: str) -> str:
+        """Quita espacios sobrantes y rechaza un resumen vacío."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("el resumen técnico no puede estar vacío")
+        return cleaned
