@@ -247,6 +247,23 @@ Todas, salvo `ValueError`, son `ExtractionError` o heredan de ella.
 
 Con el texto ambiguo, los dos modelos devolvieron la lista de tecnologías vacía en lugar de inventar una, y el validador la rechazó. Por eso la regla "al menos una" se controla en el validador y no en el esquema que recibe el proveedor: ahí obligaría al modelo a completar la lista.
 
+### Prueba de respuesta cortada
+
+Con `max_tokens=20` en lugar de 1024, los dos modelos reales cortaron la respuesta en los tres intentos y `process_text()` lanzó `IncompleteResponseError` (2026-12-21). Log de Anthropic:
+
+```text
+2026-12-21 15:57:04,992 INFO    Inicio: 107 caracteres, proveedor anthropic
+2026-12-21 15:57:04,993 INFO    Intento 1 de 3: consultando al modelo
+2026-12-21 15:57:06,160 WARNING Intento 1 de 3: validación fallida (IncompleteResponseError: La respuesta del modelo está incompleta (motivo de corte: max_tokens).)
+2026-12-21 15:57:07,166 INFO    Intento 2 de 3: consultando al modelo
+2026-12-21 15:57:08,216 WARNING Intento 2 de 3: validación fallida (IncompleteResponseError: La respuesta del modelo está incompleta (motivo de corte: max_tokens).)
+2026-12-21 15:57:10,617 INFO    Intento 3 de 3: consultando al modelo
+2026-12-21 15:57:11,477 WARNING Intento 3 de 3: validación fallida (IncompleteResponseError: La respuesta del modelo está incompleta (motivo de corte: max_tokens).)
+2026-12-21 15:57:11,477 ERROR   Resultado: falló tras 3 intento(s) de la cadena en 6.5 s (IncompleteResponseError: La respuesta del modelo está incompleta (motivo de corte: max_tokens).)
+```
+
+Con OpenAI el resultado fue el mismo, con motivo de corte `length`. El límite se bajó desde un script aparte, porque `process_text()` no permite cambiarlo. Los tests cubren el mismo caso con respuestas simuladas, además de la recuperación cuando un intento posterior sale bien.
+
 ### Limitaciones
 
 - El esquema valida la forma de la respuesta, no que sea correcta. En una prueba, OpenAI listó `pg-primary`, el nombre de un servidor, como tecnología.
