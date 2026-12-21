@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 
 class ChatMessage(BaseModel):
@@ -73,6 +74,14 @@ class NivelCriticidad(StrEnum):
     ALTA = "alta"
 
 
+NO_TECHNOLOGIES = "sin_tecnologias"
+"""Tipo del error de validación de una lista de tecnologías vacía.
+
+Tiene un tipo propio para distinguirlo de un error de formato: el modelo
+respondió bien, pero el texto no nombra ninguna tecnología.
+"""
+
+
 class ExtraccionTecnica(BaseModel):
     """Información técnica extraída de un texto, como un log o una arquitectura."""
 
@@ -103,7 +112,7 @@ class ExtraccionTecnica(BaseModel):
     def tecnologias_not_blank(cls, value: list[str]) -> list[str]:
         """Quita espacios sobrantes y rechaza una lista vacía o con nombres vacíos."""
         if not value:
-            raise ValueError("debe haber al menos una tecnología")
+            raise PydanticCustomError(NO_TECHNOLOGIES, "debe haber al menos una tecnología")
         cleaned = [item.strip() for item in value]
         if not all(cleaned):
             raise ValueError("las tecnologías no pueden ser textos vacíos")

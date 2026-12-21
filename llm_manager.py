@@ -29,7 +29,7 @@ class UnsupportedProviderError(ValueError):
     """El proveedor de LLM falta o no está admitido por ``AsyncLLMManager``.
 
     Hereda de ``ValueError`` para que el código que ya captura ``ValueError``
-    (por ejemplo ``main.py``) siga funcionando sin cambios. Se usa tanto para
+    (por ejemplo ``modulo1.py``) siga funcionando sin cambios. Se usa tanto para
     un proveedor ausente o vacío como para uno desconocido; solo cambia el
     mensaje.
 

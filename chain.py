@@ -38,7 +38,7 @@ from anthropic_client import AnthropicClient
 from base_client import BaseLLMClient
 from llm_manager import AsyncLLMManager
 from openai_client import OpenAIClient
-from schemas import ExtraccionTecnica, ModelConfig
+from schemas import NO_TECHNOLOGIES, ExtraccionTecnica, ModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +172,10 @@ class InvalidFormatError(ExtractionError):
     """La respuesta no es un JSON válido o no cumple el esquema."""
 
 
+class NoTechnologiesError(ExtractionError):
+    """El modelo respondió bien, pero el texto no nombra ninguna tecnología."""
+
+
 class RefusedResponseError(ExtractionError):
     """El modelo se negó a responder o el proveedor filtró la respuesta."""
 
@@ -190,7 +194,8 @@ REFUSED_REASONS = frozenset({"content_filter", "refusal"})
 RETRYABLE_ERRORS = (IncompleteResponseError, InvalidFormatError)
 """Errores que se reintentan: otra respuesta del modelo puede venir bien.
 
-No incluye ``RefusedResponseError`` ni los errores de la API: los transitorios
+No incluye ``NoTechnologiesError`` (el dato falta en el texto, no en la
+respuesta), ``RefusedResponseError`` ni los errores de la API: los transitorios
 (red, rate limit...) ya los reintenta el SDK (``LLM_MAX_RETRIES``) y los
 permanentes (API key inválida, solicitud inválida) fallarían igual.
 """
@@ -283,19 +288,24 @@ def _refused(reason: str | None) -> RefusedResponseError:
     )
 
 
-def _invalid_format(error: BaseException | None) -> InvalidFormatError:
-    """Arma el error de formato con los campos que fallaron, sin los valores recibidos.
+def _invalid_format(error: BaseException | None) -> ExtractionError:
+    """Arma el error de validación con los campos que fallaron, sin los valores recibidos.
 
-    De cada campo informa el tipo de error de Pydantic o, si lo rechazó un
-    validador de ``schemas.py``, su mensaje, que es un texto fijo.
+    Devuelve ``NoTechnologiesError`` si lo único que falla es que no hay
+    tecnologías, y ``InvalidFormatError`` en los demás casos. De cada campo
+    informa el tipo de error de Pydantic o, si lo rechazó un validador de
+    ``schemas.py``, su mensaje, que es un texto fijo.
     """
     detail = "no es un JSON con el formato esperado"
     while error is not None:
         if isinstance(error, ValidationError):
+            items = error.errors(include_url=False, include_input=False)
+            if [item["type"] for item in items] == [NO_TECHNOLOGIES]:
+                return NoTechnologiesError("El texto no nombra ninguna tecnología.")
             detail = "; ".join(
                 f"{'.'.join(map(str, item['loc'])) or 'respuesta'}: "
                 f"{item.get('ctx', {}).get('error', item['type'])}"
-                for item in error.errors(include_url=False, include_input=False)
+                for item in items
             )
             break
         error = error.__cause__
@@ -318,6 +328,7 @@ async def process_text(text: str, *, provider: str | None = None) -> ExtraccionT
     - ``ExtractionError`` si no se obtiene un resultado válido. Se puede
       capturar esa clase o una subclase: ``IncompleteResponseError`` e
       ``InvalidFormatError`` (tras agotar los reintentos),
+      ``NoTechnologiesError`` (el texto no nombra ninguna),
       ``RefusedResponseError`` o ``ProviderError`` (falló la API).
 
     Registra el inicio, cada intento, cada validación fallida con su motivo y

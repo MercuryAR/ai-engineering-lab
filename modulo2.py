@@ -20,17 +20,17 @@ import logging
 import sys
 from dataclasses import dataclass
 
-from chain import ExtractionError, InvalidFormatError, process_text
+from chain import ExtractionError, NoTechnologiesError, process_text
 from llm_manager import AsyncLLMManager
 
 
 @dataclass(frozen=True)
 class Example:
-    """Texto de ejemplo; ``may_be_rejected`` admite que no cumpla el esquema."""
+    """Texto de ejemplo; ``may_lack_technologies`` admite que no nombre ninguna."""
 
     title: str
     text: str
-    may_be_rejected: bool = False
+    may_lack_technologies: bool = False
 
 
 EXAMPLES = (
@@ -52,7 +52,7 @@ EXAMPLES = (
         "Texto ambiguo (prueba de estrés)",
         "Desde ayer la cosa anda rara: a veces tarda, a veces no. Alguien tocó algo pero nadie "
         "sabe bien qué. Habría que mirarlo en algún momento.",
-        may_be_rejected=True,
+        may_lack_technologies=True,
     ),
 )
 
@@ -87,7 +87,7 @@ async def run_example(example: Example, provider: str | None) -> bool:
         result = await process_text(example.text, provider=provider)
     except ExtractionError as exc:
         sys.stdout.flush()
-        if example.may_be_rejected and isinstance(exc, InvalidFormatError):
+        if example.may_lack_technologies and isinstance(exc, NoTechnologiesError):
             print(f"Rechazado por el validador, como se esperaba: {exc}", flush=True)
             return True
         print(f"[Error] {exc}", file=sys.stderr, flush=True)
@@ -96,18 +96,25 @@ async def run_example(example: Example, provider: str | None) -> bool:
     return True
 
 
-async def main() -> int:
-    """Procesa todos los ejemplos, uno por uno. Devuelve 0 si todo salió bien, 1 si no."""
-    args = parse_args()
+async def run(provider: str | None = None) -> bool:
+    """Procesa todos los ejemplos, uno por uno. Devuelve True si todo salió bien.
+
+    ``provider`` en ``None`` usa ``LLM_PROVIDER``. La usa también ``main.py``.
+    """
     configure_logging()
     try:
         # En orden y no en paralelo, para que cada log quede junto a su texto.
-        results = [await run_example(example, args.provider) for example in EXAMPLES]
+        results = [await run_example(example, provider) for example in EXAMPLES]
     except ValueError as exc:
         # Falta el proveedor, no es válido o falta la API key: es un error de configuración.
         print(f"Error de configuración: {exc}", file=sys.stderr)
-        return 1
-    return 0 if all(results) else 1
+        return False
+    return all(results)
+
+
+async def main() -> int:
+    """Ejecuta el script. Devuelve 0 si todo salió bien, 1 si no."""
+    return 0 if await run(parse_args().provider) else 1
 
 
 if __name__ == "__main__":

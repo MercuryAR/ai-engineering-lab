@@ -114,11 +114,13 @@ async def run_streaming(client: BaseLLMClient) -> bool:
     return ok
 
 
-async def main() -> int:
-    """Crea el cliente y ejecuta ambos modos. Devuelve 0 si todo salió bien, 1 si no."""
-    args = parse_args()
+async def run(provider: str | None = None) -> bool:
+    """Crea el cliente y ejecuta ambos modos. Devuelve True si todo salió bien.
+
+    ``provider`` en ``None`` usa ``LLM_PROVIDER``. La usa también ``main.py``.
+    """
     try:
-        client = AsyncLLMManager(provider=args.provider).get_client()
+        client = AsyncLLMManager(provider=provider).get_client()
     except ValueError as exc:
         # Falta el proveedor, no es válido o falta la API key: es un error de configuración.
         print(f"Error de configuración: {exc}", file=sys.stderr)
@@ -128,13 +130,18 @@ async def main() -> int:
             "correspondiente (OPENAI_API_KEY o ANTHROPIC_API_KEY).",
             file=sys.stderr,
         )
-        return 1
+        return False
 
     print(f"Pregunta: {QUESTION}")
     normal_ok = await run_normal(client)
     # El streaming se prueba siempre, aunque el modo normal haya fallado.
     streaming_ok = await run_streaming(client)
-    return 0 if normal_ok and streaming_ok else 1
+    return normal_ok and streaming_ok
+
+
+async def main() -> int:
+    """Ejecuta el script. Devuelve 0 si todo salió bien, 1 si no."""
+    return 0 if await run(parse_args().provider) else 1
 
 
 if __name__ == "__main__":
