@@ -26,14 +26,15 @@ def isolated_env(monkeypatch, tmp_path):
     """Aísla cada test del entorno real de la máquina.
 
     - Borra las variables ``OPENAI_*``, ``ANTHROPIC_*`` y ``LLM_*`` (proveedor,
-      reintentos, tiempo de espera y límite de tokens).
+      reintentos, tiempo de espera y límite de tokens), y las de trazas de
+      LangSmith (``LANGSMITH_*`` y ``LANGCHAIN_*``).
     - Usa una carpeta personal (``HOME``) vacía, para que el SDK de Anthropic
       no encuentre perfiles ni credenciales locales del usuario.
     - Evita que ``load_dotenv()`` lea un ``.env`` real.
     - Bloquea las conexiones de red reales: si algo intenta salir, el test falla.
     """
     for name in list(os.environ):
-        if name.startswith(("OPENAI_", "ANTHROPIC_", "LLM_")):
+        if name.startswith(("OPENAI_", "ANTHROPIC_", "LLM_", "LANGSMITH_", "LANGCHAIN_")):
             monkeypatch.delenv(name)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(llm_manager, "load_dotenv", lambda *args, **kwargs: False)
