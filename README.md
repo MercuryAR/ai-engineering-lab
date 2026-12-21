@@ -188,6 +188,8 @@ Los resultados van a stdout y los logs a stderr:
 
 El código de salida es `0` si los tres textos dieron un resultado esperado y `1` si no. En el texto ambiguo lo esperado es que el validador lo rechace.
 
+Los intentos que cuenta el log son los de la cadena. Si el SDK reintenta por un error de red o de rate limit, aparece una línea aparte que empieza con `Retrying request`.
+
 ### Uso desde código
 
 ```python
@@ -218,7 +220,7 @@ texto -> prompt -> modelo con salida estructurada -> validación -> ExtraccionTe
             +-------- reintento (.with_retry) -----------+
 ```
 
-- **Esquema** (`schemas.py`): `ExtraccionTecnica` define `tecnologias` (al menos una), `nivel_de_criticidad` (`baja`, `media` o `alta`) y `resumen_tecnico`. Las descripciones de los campos se envían al modelo como instrucciones.
+- **Esquema** (`schemas.py`): `ExtraccionTecnica` define `tecnologias` (al menos una; las repetidas se quitan), `nivel_de_criticidad` (`baja`, `media` o `alta`) y `resumen_tecnico`. Las descripciones de los campos se envían al modelo como instrucciones.
 - **Prompt**: `EXTRACTION_PROMPT` es un `ChatPromptTemplate` con roles `system` y `human` y dos variables, el texto y las instrucciones de formato. Define cada nivel de criticidad y pide no inventar tecnologías.
 - **Cadena LCEL**: `build_chain()` compone `prompt | model.with_structured_output(ExtraccionTecnica, ...) | validación`. Usa `method="json_schema"`, porque con el modelo de Claude por defecto el método predeterminado no garantiza el formato.
 - **Respuestas cortadas**: antes de aceptar el objeto se revisa el motivo de corte (`finish_reason` o `stop_reason`). Una respuesta cortada por falta de tokens se rechaza aunque su JSON valide.
@@ -231,14 +233,15 @@ texto -> prompt -> modelo con salida estructurada -> validación -> ExtraccionTe
 
 | Excepción | Cuándo | ¿Reintenta la cadena? |
 |---|---|---|
-| `ValueError` | Texto vacío o configuración inválida; no se contacta al proveedor | No |
+| `ValueError` | Texto vacío o con caracteres inválidos, o configuración inválida; no se contacta al proveedor | No |
 | `InvalidFormatError` | JSON mal formado o que no cumple el esquema | Sí |
 | `IncompleteResponseError` | Respuesta cortada, por ejemplo por falta de tokens | Sí |
 | `NoTechnologiesError` | El texto no nombra ninguna tecnología | No |
 | `RefusedResponseError` | El modelo se negó o el proveedor filtró la respuesta | No |
 | `ProviderError` | Falló la API (red, rate limit, API key) o se agotó el tiempo | No |
+| `ExtractionError` | Error no previsto, por ejemplo una respuesta dañada por un proxy | No |
 
-Todas, salvo `ValueError`, heredan de `ExtractionError`.
+Todas, salvo `ValueError`, son `ExtractionError` o heredan de ella.
 
 ### Prueba de estrés
 
@@ -249,6 +252,7 @@ Con el texto ambiguo, los dos modelos devolvieron la lista de tecnologías vací
 - El esquema valida la forma de la respuesta, no que sea correcta. En una prueba, OpenAI listó `pg-primary`, el nombre de un servidor, como tecnología.
 - Una respuesta cortada se reintenta con el mismo `max_tokens` (1024), así que puede volver a cortarse.
 - `LLM_MAX_CONVERSATION_TOKENS` no se aplica al pipeline.
+- Con OpenAI solo se usa Chat Completions. Los modelos disponibles únicamente en la API Responses no funcionan.
 
 ## Uso como librería del Módulo 1
 
@@ -383,6 +387,6 @@ En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`
 - Las API keys las lee el SDK desde el entorno: el código no las imprime, no las registra y no las incluye en los mensajes de error.
 - Los mensajes de error solo incluyen un resumen breve del campo `message` devuelto por la API (máximo 200 caracteres), nunca el cuerpo completo ni la solicitud.
 - El texto generado por el modelo debe tratarse como no confiable por quien lo consuma.
-- Los logs del pipeline registran el largo del texto de entrada, nunca su contenido, la respuesta del modelo ni las API keys.
-- El texto a analizar se envía separado por etiquetas y el prompt pide no seguir instrucciones que contenga. Eso reduce el riesgo de manipulación (prompt injection), pero no lo elimina.
+- Los logs del pipeline registran el largo del texto de entrada, nunca su contenido, la respuesta del modelo ni las API keys. De un error de la API registran solo el tipo, porque su mensaje podría repetir parte del texto; ese mensaje sí está en la excepción `ProviderError`, que `modulo2.py` muestra.
+- El texto a analizar se envía separado por etiquetas, que no puede cerrar porque se neutralizan las que traiga, y el prompt pide no seguir instrucciones que contenga. Eso reduce el riesgo de manipulación (prompt injection), pero no lo elimina.
 - LangChain incluye LangSmith, que está desactivado. Si se define `LANGSMITH_TRACING=true` en el entorno, los textos y las respuestas se envían a ese servicio.

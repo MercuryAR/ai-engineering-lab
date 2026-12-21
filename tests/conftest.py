@@ -234,8 +234,10 @@ def fake_chat_model(monkeypatch):
 
     ``fake_chat_model(provider, *responses)`` devuelve ``(model, requests)``.
     Cada respuesta es un diccionario con ``content`` y, opcionales, ``reason``
-    (motivo de corte), ``refusal`` (solo OpenAI) o ``status`` (error HTTP). Se
-    entregan en orden, una por solicitud; la última se repite.
+    (motivo de corte; ``None`` explícito lo omite), ``refusal`` (solo OpenAI),
+    ``status`` (error HTTP, con ``message`` opcional) o ``raw`` (cuerpo HTTP 200
+    literal, con ``type`` como content-type). Se entregan en orden, una por
+    solicitud; la última se repite.
     """
 
     def factory(provider, *responses):
@@ -245,11 +247,20 @@ def fake_chat_model(monkeypatch):
             requests.append(json.loads(request.content))
             response = responses[min(len(requests), len(responses)) - 1]
             if "status" in response:
-                error = {"error": {"type": "x", "message": "error simulado"}}
+                message = response.get("message", "error simulado")
+                error = {"error": {"type": "x", "message": message}}
                 return httpx2.Response(response["status"], json={"type": "error", **error})
+            if "raw" in response:
+                headers = {"content-type": response.get("type", "application/json")}
+                return httpx2.Response(200, content=response["raw"], headers=headers)
             body = _structured_response(
                 provider, response["content"], response.get("reason"), response.get("refusal")
             )
+            if "reason" in response and response["reason"] is None:
+                if provider == "openai":
+                    body["choices"][0]["finish_reason"] = None
+                else:
+                    body["stop_reason"] = None
             return httpx2.Response(200, json=body)
 
         monkeypatch.setenv(f"{provider.upper()}_API_KEY", DUMMY_KEY)

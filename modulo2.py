@@ -72,9 +72,14 @@ def parse_args() -> argparse.Namespace:
 
 
 def configure_logging() -> None:
-    """Muestra en stderr los logs del pipeline, y de las librerías solo los avisos."""
+    """Muestra en stderr los logs del pipeline y los reintentos de los SDK.
+
+    De las demás librerías, solo los avisos.
+    """
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)-7s %(message)s")
-    logging.getLogger("chain").setLevel(logging.INFO)
+    # En nivel INFO, estos módulos de los SDK solo registran sus reintentos.
+    for name in ("chain", "openai._base_client", "anthropic._base_client"):
+        logging.getLogger(name).setLevel(logging.INFO)
 
 
 async def run_example(example: Example, provider: str | None) -> bool:

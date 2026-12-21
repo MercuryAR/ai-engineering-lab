@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -71,6 +74,32 @@ def test_api_error_is_a_failure_even_in_the_stress_text(run_modulo2, provider):
     assert output.err.count("[Error]") == 3
     assert "API key inválida" in output.err
     assert "Traceback" not in output.err
+
+
+def test_damaged_response_is_not_a_configuration_error(run_modulo2):
+    code, output, requests = run_modulo2("openai", {"raw": b"{roto"}, VALID)
+    assert code == 1
+    assert len(requests) == 3  # Sigue con los otros textos.
+    assert output.err.count("[Error]") == 1
+    assert "Error de configuración" not in output.err
+
+
+def test_logging_shows_attempts_and_sdk_retries_but_no_debug():
+    # En un proceso aparte: ``basicConfig`` no hace nada si pytest ya configuró logging.
+    code = (
+        "import logging, modulo2\n"
+        "modulo2.configure_logging()\n"
+        "for name in ('chain', 'openai._base_client', 'anthropic._base_client', 'httpx2'):\n"
+        "    logging.getLogger(name).info('info %s', name)\n"
+        "    logging.getLogger(name).debug('debug %s', name)\n"
+    )
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    shown = [line.split()[-1] for line in result.stderr.splitlines()]
+    assert shown == ["chain", "openai._base_client", "anthropic._base_client"]
+    assert "debug" not in result.stderr
 
 
 def test_missing_api_key_returns_1(monkeypatch, capsys):
