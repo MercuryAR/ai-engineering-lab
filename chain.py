@@ -284,12 +284,17 @@ def _refused(reason: str | None) -> RefusedResponseError:
 
 
 def _invalid_format(error: BaseException | None) -> InvalidFormatError:
-    """Arma el error de formato con los campos que fallaron, sin los valores recibidos."""
+    """Arma el error de formato con los campos que fallaron, sin los valores recibidos.
+
+    De cada campo informa el tipo de error de Pydantic o, si lo rechazó un
+    validador de ``schemas.py``, su mensaje, que es un texto fijo.
+    """
     detail = "no es un JSON con el formato esperado"
     while error is not None:
         if isinstance(error, ValidationError):
             detail = "; ".join(
-                f"{'.'.join(map(str, item['loc'])) or 'respuesta'}: {item['type']}"
+                f"{'.'.join(map(str, item['loc'])) or 'respuesta'}: "
+                f"{item.get('ctx', {}).get('error', item['type'])}"
                 for item in error.errors(include_url=False, include_input=False)
             )
             break
