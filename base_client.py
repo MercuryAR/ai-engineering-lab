@@ -84,7 +84,7 @@ class BaseLLMClient(ABC):
     vez que empieza a llegar la respuesta, no se corta.
     """
 
-    TOTAL_TIMEOUT_DETAIL = "tiempo de espera agotado tras varios reintentos."
+    TOTAL_TIMEOUT_DETAIL = "se agotó el tiempo total de espera."
     """Detalle del mensaje controlado cuando se supera ``MAX_TOTAL_WAIT``."""
 
     TIMEOUT = 60.0

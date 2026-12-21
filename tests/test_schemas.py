@@ -112,6 +112,13 @@ def test_extraccion_rejects_invalid_data(field, value):
     assert excinfo.value.errors()[0]["loc"][0] == field
 
 
+def test_extraccion_removes_repeated_technologies():
+    names = ["Redis", "redis", "Kafka", " REDIS ", "Kafka"]
+    assert ExtraccionTecnica(**{**EXTRACCION, "tecnologias": names}).tecnologias == [
+        "Redis", "Kafka",
+    ]
+
+
 @pytest.mark.parametrize("field", list(EXTRACCION))
 def test_extraccion_requires_every_field(field):
     data = {key: value for key, value in EXTRACCION.items() if key != field}

@@ -19,6 +19,7 @@ Importar este módulo no lee el ``.env``, no crea clientes, no configura
 import asyncio
 import logging
 import os
+import re
 import time
 import warnings
 from typing import Any, NoReturn
@@ -68,6 +69,9 @@ Formato de la respuesta:
 HUMAN_PROMPT = "<texto>\n{texto}\n</texto>"
 """Mensaje ``human``, con el texto de entrada separado por etiquetas."""
 
+_TEXT_TAG = re.compile(r"<(?=\s*/?\s*texto\b)", re.IGNORECASE)
+"""El ``<`` de una etiqueta ``<texto>`` o ``</texto>`` escrita dentro del texto de entrada."""
+
 FORMAT_INSTRUCTIONS = "Un objeto con estos campos:\n" + "\n".join(
     f"- {name}: {field.description}" for name, field in ExtraccionTecnica.model_fields.items()
 )
@@ -98,6 +102,9 @@ def create_chat_model(
     - OpenAI: con el modelo por defecto se envía ``reasoning_effort="none"``.
       Sin eso, ``ChatOpenAI`` descarta en silencio ``temperature`` en los
       modelos ``gpt-5*``. Con otro modelo ``gpt-5*`` la descarta igual.
+      Siempre se usa Chat Completions, como en el Módulo 1: la API Responses,
+      que ``ChatOpenAI`` elige sola para algunos modelos, no informa el motivo
+      de corte que revisa la cadena.
     - Anthropic: ``temperature`` no se envía, porque la API la rechaza (ver
       ``AnthropicClient``). Si ``config`` trae una distinta del valor por
       defecto se emite el mismo ``UserWarning`` que en el Módulo 1.
@@ -124,7 +131,9 @@ def create_chat_model(
     if client_class is OpenAIClient:
         _require_api_key("OPENAI_API_KEY", OpenAIClient.PROVIDER_NAME)
         extra = {"reasoning_effort": "none"} if model == OpenAIClient.DEFAULT_MODEL else {}
-        return ChatOpenAI(**common, temperature=settings.temperature, **extra)
+        return ChatOpenAI(
+            **common, temperature=settings.temperature, use_responses_api=False, **extra
+        )
 
     if client_class is AnthropicClient:
         _require_api_key("ANTHROPIC_API_KEY", AnthropicClient.PROVIDER_NAME)
@@ -159,7 +168,8 @@ def _require_api_key(name: str, provider_name: str) -> None:
 class ExtractionError(Exception):
     """No se obtuvo un ``ExtraccionTecnica`` válido. Clase base de los errores del pipeline.
 
-    Los mensajes no incluyen el texto de entrada ni la respuesta del modelo; el
+    Los mensajes no incluyen el texto de entrada ni la respuesta del modelo,
+    salvo ``ProviderError``, que trae un resumen del error que informó la API. El
     error original queda en ``__cause__``.
     """
 
@@ -294,7 +304,8 @@ def _invalid_format(error: BaseException | None) -> ExtractionError:
     Devuelve ``NoTechnologiesError`` si lo único que falla es que no hay
     tecnologías, y ``InvalidFormatError`` en los demás casos. De cada campo
     informa el tipo de error de Pydantic o, si lo rechazó un validador de
-    ``schemas.py``, su mensaje, que es un texto fijo.
+    ``schemas.py``, su mensaje, que es un texto fijo. El nombre de un campo que
+    no está en el esquema lo eligió el modelo, así que tampoco se muestra.
     """
     detail = "no es un JSON con el formato esperado"
     while error is not None:
@@ -302,14 +313,19 @@ def _invalid_format(error: BaseException | None) -> ExtractionError:
             items = error.errors(include_url=False, include_input=False)
             if [item["type"] for item in items] == [NO_TECHNOLOGIES]:
                 return NoTechnologiesError("El texto no nombra ninguna tecnología.")
-            detail = "; ".join(
-                f"{'.'.join(map(str, item['loc'])) or 'respuesta'}: "
-                f"{item.get('ctx', {}).get('error', item['type'])}"
-                for item in items
-            )
+            detail = "; ".join(map(_describe_item, items))
             break
         error = error.__cause__
     return InvalidFormatError(f"La respuesta del modelo no cumple el esquema ({detail}).")
+
+
+def _describe_item(item: Any) -> str:
+    """Resume un error de Pydantic como ``campo: motivo``, sin datos de la respuesta."""
+    loc = item["loc"]
+    if loc and loc[0] not in ExtraccionTecnica.model_fields:
+        return "campo no permitido"
+    reason = item.get("ctx", {}).get("error", item["type"])
+    return f"{'.'.join(map(str, loc)) or 'respuesta'}: {reason}"
 
 
 # --- Punto de entrada ----------------------------------------------------------
@@ -323,19 +339,32 @@ async def process_text(text: str, *, provider: str | None = None) -> ExtraccionT
 
     Lanza:
 
-    - ``ValueError`` si el texto está vacío o la configuración no es válida
-      (proveedor, variables o API key), antes de contactar al proveedor.
+    - ``ValueError`` si el texto está vacío o tiene caracteres inválidos, o si
+      la configuración no es válida (proveedor, variables o API key), antes de
+      contactar al proveedor.
     - ``ExtractionError`` si no se obtiene un resultado válido. Se puede
       capturar esa clase o una subclase: ``IncompleteResponseError`` e
       ``InvalidFormatError`` (tras agotar los reintentos),
       ``NoTechnologiesError`` (el texto no nombra ninguna),
-      ``RefusedResponseError`` o ``ProviderError`` (falló la API).
+      ``RefusedResponseError`` o ``ProviderError`` (falló la API). Un error no
+      previsto, como una respuesta dañada por un proxy, usa la clase base.
 
     Registra el inicio, cada intento, cada validación fallida con su motivo y
-    el resultado. Los logs incluyen el largo del texto, nunca su contenido.
+    el resultado. Los intentos son los de la cadena: no cuentan los reintentos
+    que hace el SDK. Los logs incluyen el largo del texto, nunca su contenido,
+    y de un error de la API solo su tipo, porque el mensaje del proveedor
+    podría repetir parte del texto.
+
+    Las etiquetas ``<texto>`` que traiga el texto se neutralizan, para que no
+    pueda cerrar la que lo separa de las instrucciones.
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("el texto a procesar no puede estar vacío")
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        # ``from None``: la excepción original contiene el texto completo.
+        raise ValueError("el texto a procesar tiene caracteres inválidos en UTF-8") from None
 
     manager = AsyncLLMManager(provider=provider)
     chain = build_chain(create_chat_model(manager.provider))
@@ -344,17 +373,20 @@ async def process_text(text: str, *, provider: str | None = None) -> ExtraccionT
     start = time.monotonic()
     try:
         async with asyncio.timeout(BaseLLMClient.MAX_TOTAL_WAIT):
-            result = await chain.ainvoke({"texto": text}, config={"callbacks": [log]})
+            result = await chain.ainvoke(
+                {"texto": _TEXT_TAG.sub("&lt;", text)}, config={"callbacks": [log]}
+            )
     except Exception as exc:
         error = _to_extraction_error(exc, manager)
         logger.error(
-            "Resultado: falló tras %d intento(s) en %.1f s (%s: %s)",
+            "Resultado: falló tras %d intento(s) de la cadena en %.1f s (%s: %s)",
             log.attempts,
             time.monotonic() - start,
-            type(error or exc).__name__,
-            error or "error inesperado",
+            type(error).__name__,
+            # Sin el mensaje del proveedor, que podría repetir parte del texto.
+            type(exc).__name__ if isinstance(error, ProviderError) else error,
         )
-        if error is None or error is exc:
+        if error is exc:
             raise
         raise error from exc
     logger.info(
@@ -367,12 +399,13 @@ async def process_text(text: str, *, provider: str | None = None) -> ExtraccionT
     return result
 
 
-def _to_extraction_error(exc: Exception, manager: AsyncLLMManager) -> ExtractionError | None:
+def _to_extraction_error(exc: Exception, manager: AsyncLLMManager) -> ExtractionError:
     """Traduce una excepción de la cadena a un ``ExtractionError``.
 
     Los errores de la API usan los mismos mensajes en español que los clientes
-    del Módulo 1. Devuelve ``None`` si es un error inesperado, que debe
-    propagarse sin cambios.
+    del Módulo 1. De un error no previsto solo se informa el tipo: por ejemplo,
+    el SDK lanza ``JSONDecodeError`` o ``AttributeError`` si un proxy devuelve
+    una respuesta dañada.
     """
     if isinstance(exc, ExtractionError):
         return exc
@@ -381,7 +414,9 @@ def _to_extraction_error(exc: Exception, manager: AsyncLLMManager) -> Extraction
     else:
         detail = manager.get_client()._describe_error(exc)
         if detail is None:
-            return None
+            return ExtractionError(
+                f"Error inesperado al procesar la respuesta ({type(exc).__name__})."
+            )
     return ProviderError(f"{manager.PROVIDERS[manager.provider].PROVIDER_NAME}: {detail}")
 
 

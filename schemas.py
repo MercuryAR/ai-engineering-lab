@@ -110,13 +110,19 @@ class ExtraccionTecnica(BaseModel):
     @field_validator("tecnologias")
     @classmethod
     def tecnologias_not_blank(cls, value: list[str]) -> list[str]:
-        """Quita espacios sobrantes y rechaza una lista vacía o con nombres vacíos."""
+        """Quita espacios y repetidas; rechaza una lista vacía o con nombres vacíos.
+
+        Las repetidas se comparan sin distinguir mayúsculas y queda la primera.
+        """
         if not value:
             raise PydanticCustomError(NO_TECHNOLOGIES, "debe haber al menos una tecnología")
         cleaned = [item.strip() for item in value]
         if not all(cleaned):
             raise ValueError("las tecnologías no pueden ser textos vacíos")
-        return cleaned
+        unique: dict[str, str] = {}
+        for item in cleaned:
+            unique.setdefault(item.casefold(), item)
+        return list(unique.values())
 
     @field_validator("nivel_de_criticidad", mode="before")
     @classmethod
