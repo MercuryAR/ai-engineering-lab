@@ -1,21 +1,31 @@
 """Pipeline de extracción técnica con LangChain (LCEL), Módulo 2.
 
-``EXTRACTION_PROMPT`` es el prompt que pide extraer la información técnica de
-un texto. ``create_chat_model()`` crea el modelo de chat de LangChain (``ChatOpenAI`` o
-``ChatAnthropic``) reutilizando la configuración del Módulo 1: el proveedor,
-los reintentos y el tiempo de espera los resuelve ``AsyncLLMManager``, y el
-modelo por defecto es el de cada cliente. ``build_chain()`` une ambos con la
-salida estructurada y el reintento automático, y devuelve un
-``ExtraccionTecnica`` válido o lanza un ``ExtractionError``. Importar este módulo no lee el
-``.env``, no crea clientes ni realiza llamadas de red.
+Punto de entrada: ``await process_text(texto)`` devuelve un
+``ExtraccionTecnica`` válido o lanza un ``ExtractionError``, y registra cada
+paso con ``logging``. Por dentro usa:
+
+- ``create_chat_model()``: modelo de chat de LangChain (``ChatOpenAI`` o
+  ``ChatAnthropic``) con la configuración del Módulo 1. El proveedor, los
+  reintentos y el tiempo de espera los resuelve ``AsyncLLMManager``, y el
+  modelo por defecto es el de cada cliente.
+- ``EXTRACTION_PROMPT``: prompt que pide extraer la información técnica.
+- ``build_chain()``: cadena LCEL que une ambos con la salida estructurada, la
+  validación y el reintento automático.
+
+Importar este módulo no lee el ``.env``, no crea clientes, no configura
+``logging`` ni realiza llamadas de red.
 """
 
+import asyncio
+import logging
 import os
+import time
 import warnings
 from typing import Any, NoReturn
 
 import openai
 from langchain_anthropic import ChatAnthropic
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.prompts import ChatPromptTemplate
@@ -25,9 +35,12 @@ from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 
 from anthropic_client import AnthropicClient
+from base_client import BaseLLMClient
 from llm_manager import AsyncLLMManager
 from openai_client import OpenAIClient
 from schemas import ExtraccionTecnica, ModelConfig
+
+logger = logging.getLogger(__name__)
 
 EXTRACTION_TEMPERATURE = 0.0
 """Temperatura por defecto del pipeline: la extracción debe ser lo más estable posible."""
@@ -144,7 +157,7 @@ def _require_api_key(name: str, provider_name: str) -> None:
 
 
 class ExtractionError(Exception):
-    """El modelo respondió, pero no se obtuvo un ``ExtraccionTecnica`` válido.
+    """No se obtuvo un ``ExtraccionTecnica`` válido. Clase base de los errores del pipeline.
 
     Los mensajes no incluyen el texto de entrada ni la respuesta del modelo; el
     error original queda en ``__cause__``.
@@ -161,6 +174,10 @@ class InvalidFormatError(ExtractionError):
 
 class RefusedResponseError(ExtractionError):
     """El modelo se negó a responder o el proveedor filtró la respuesta."""
+
+
+class ProviderError(ExtractionError):
+    """Falló la llamada al proveedor: red, rate limit, API key, tiempo de espera..."""
 
 
 COMPLETE_REASONS = frozenset({"stop", "end_turn"})
@@ -278,3 +295,111 @@ def _invalid_format(error: BaseException | None) -> InvalidFormatError:
             break
         error = error.__cause__
     return InvalidFormatError(f"La respuesta del modelo no cumple el esquema ({detail}).")
+
+
+# --- Punto de entrada ----------------------------------------------------------
+
+
+async def process_text(text: str, *, provider: str | None = None) -> ExtraccionTecnica:
+    """Extrae la información técnica de ``text`` y la devuelve validada.
+
+    ``provider`` en ``None`` usa ``LLM_PROVIDER``. La llamada completa, con
+    todos los reintentos, no supera ``BaseLLMClient.MAX_TOTAL_WAIT`` segundos.
+
+    Lanza:
+
+    - ``ValueError`` si el texto está vacío o la configuración no es válida
+      (proveedor, variables o API key), antes de contactar al proveedor.
+    - ``ExtractionError`` si no se obtiene un resultado válido. Se puede
+      capturar esa clase o una subclase: ``IncompleteResponseError`` e
+      ``InvalidFormatError`` (tras agotar los reintentos),
+      ``RefusedResponseError`` o ``ProviderError`` (falló la API).
+
+    Registra el inicio, cada intento, cada validación fallida con su motivo y
+    el resultado. Los logs incluyen el largo del texto, nunca su contenido.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("el texto a procesar no puede estar vacío")
+
+    manager = AsyncLLMManager(provider=provider)
+    chain = build_chain(create_chat_model(manager.provider))
+    log = _AttemptLogger()
+    logger.info("Inicio: %d caracteres, proveedor %s", len(text), manager.provider)
+    start = time.monotonic()
+    try:
+        async with asyncio.timeout(BaseLLMClient.MAX_TOTAL_WAIT):
+            result = await chain.ainvoke({"texto": text}, config={"callbacks": [log]})
+    except Exception as exc:
+        error = _to_extraction_error(exc, manager)
+        logger.error(
+            "Resultado: falló tras %d intento(s) en %.1f s (%s: %s)",
+            log.attempts,
+            time.monotonic() - start,
+            type(error or exc).__name__,
+            error or "error inesperado",
+        )
+        if error is None or error is exc:
+            raise
+        raise error from exc
+    logger.info(
+        "Resultado: correcto en el intento %d, en %.1f s (criticidad %s, %d tecnología(s))",
+        log.attempts,
+        time.monotonic() - start,
+        result.nivel_de_criticidad,
+        len(result.tecnologias),
+    )
+    return result
+
+
+def _to_extraction_error(exc: Exception, manager: AsyncLLMManager) -> ExtractionError | None:
+    """Traduce una excepción de la cadena a un ``ExtractionError``.
+
+    Los errores de la API usan los mismos mensajes en español que los clientes
+    del Módulo 1. Devuelve ``None`` si es un error inesperado, que debe
+    propagarse sin cambios.
+    """
+    if isinstance(exc, ExtractionError):
+        return exc
+    if isinstance(exc, TimeoutError):
+        detail = BaseLLMClient.TOTAL_TIMEOUT_DETAIL
+    else:
+        detail = manager.get_client()._describe_error(exc)
+        if detail is None:
+            return None
+    return ProviderError(f"{manager.PROVIDERS[manager.provider].PROVIDER_NAME}: {detail}")
+
+
+class _AttemptLogger(BaseCallbackHandler):
+    """Cuenta y registra los intentos de una ejecución de la cadena.
+
+    LangChain lo avisa en cada llamada al modelo y en cada error. Se crea uno
+    por ejecución, así las llamadas concurrentes no mezclan sus cuentas.
+    """
+
+    run_inline = True
+    """Se ejecuta en el mismo hilo, para que los logs salgan en orden."""
+
+    def __init__(self) -> None:
+        self.attempts = 0
+        self._last_error: BaseException | None = None
+
+    def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+        """Registra el comienzo de cada intento."""
+        self.attempts += 1
+        logger.info("Intento %d de %d: consultando al modelo", self.attempts, MAX_ATTEMPTS)
+
+    def on_chain_error(self, error: BaseException, **kwargs: Any) -> None:
+        """Registra una sola vez cada validación fallida.
+
+        El mismo error sube por varios pasos de la cadena y LangChain avisa en
+        cada uno.
+        """
+        if isinstance(error, ExtractionError) and error is not self._last_error:
+            self._last_error = error
+            logger.warning(
+                "Intento %d de %d: validación fallida (%s: %s)",
+                self.attempts,
+                MAX_ATTEMPTS,
+                type(error).__name__,
+                error,
+            )

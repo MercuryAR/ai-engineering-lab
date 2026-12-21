@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import subprocess
 import sys
 
@@ -11,16 +12,20 @@ import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_openai import ChatOpenAI
 
+import chain
 from anthropic_client import AnthropicClient
+from base_client import BaseLLMClient
 from chain import (
     EXTRACTION_PROMPT,
     FORMAT_INSTRUCTIONS,
     MAX_ATTEMPTS,
     IncompleteResponseError,
     InvalidFormatError,
+    ProviderError,
     RefusedResponseError,
     build_chain,
     create_chat_model,
+    process_text,
 )
 from llm_manager import UnsupportedProviderError
 from openai_client import OpenAIClient
@@ -294,3 +299,142 @@ def test_retry_stops_when_a_later_error_is_permanent(fake_chat_model):
 
 def test_at_least_one_retry_is_configured():
     assert MAX_ATTEMPTS >= 2
+
+
+# --- process_text() y logs ------------------------------------------------------
+
+SECRET_TEXT = "Redis caído en el host interno-42"
+
+
+@pytest.fixture
+def run_process_text(monkeypatch, caplog, fake_chat_model):
+    """Ejecuta ``process_text()`` con respuestas simuladas.
+
+    Devuelve ``(resultado o excepción, solicitudes, logs)``, con los logs como
+    pares ``(nivel, mensaje)``.
+    """
+
+    def run(provider, *responses, text=SECRET_TEXT):
+        model, requests = fake_chat_model(provider, *responses)
+        monkeypatch.setattr(chain, "create_chat_model", lambda name: model)
+        with caplog.at_level(logging.INFO, logger="chain"):
+            try:
+                outcome = asyncio.run(process_text(text, provider=provider))
+            except Exception as exc:
+                outcome = exc
+        logs = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "chain"]
+        return outcome, requests, logs
+
+    return run
+
+
+def _summary(logs):
+    """Reduce cada log a su nivel y al texto anterior a los dos puntos."""
+    return [(level, message.split(":")[0]) for level, message in logs]
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_process_text_success_logs(run_process_text, provider):
+    result, requests, logs = run_process_text(provider, {"content": VALID})
+    assert result.model_dump(mode="json") == DATA
+    assert len(requests) == 1
+    assert _summary(logs) == [
+        ("INFO", "Inicio"), ("INFO", "Intento 1 de 3"), ("INFO", "Resultado"),
+    ]
+    assert f"{len(SECRET_TEXT)} caracteres, proveedor {provider}" in logs[0][1]
+    assert "correcto en el intento 1" in logs[-1][1]
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_process_text_recovered_logs(run_process_text, provider):
+    bad = {"content": json.dumps({**DATA, "tecnologias": []})}
+    result, _, logs = run_process_text(provider, bad, {"content": VALID})
+    assert isinstance(result, ExtraccionTecnica)
+    assert _summary(logs) == [
+        ("INFO", "Inicio"),
+        ("INFO", "Intento 1 de 3"),
+        ("WARNING", "Intento 1 de 3"),
+        ("INFO", "Intento 2 de 3"),
+        ("INFO", "Resultado"),
+    ]
+    assert "validación fallida (InvalidFormatError" in logs[2][1]
+    assert "tecnologias" in logs[2][1]
+    assert "correcto en el intento 2" in logs[-1][1]
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_process_text_exhausted_logs(run_process_text, provider):
+    error, requests, logs = run_process_text(provider, {"content": "{no es json"})
+    assert isinstance(error, InvalidFormatError)
+    assert len(requests) == MAX_ATTEMPTS
+    assert [level for level, _ in logs].count("WARNING") == MAX_ATTEMPTS
+    assert logs[-1][0] == "ERROR"
+    assert f"falló tras {MAX_ATTEMPTS} intento(s)" in logs[-1][1]
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_process_text_translates_api_errors(run_process_text, provider):
+    error, requests, logs = run_process_text(provider, {"status": 401})
+    assert isinstance(error, ProviderError)
+    assert "API key inválida" in str(error)
+    assert error.__cause__ is not None
+    assert len(requests) == 1
+    assert _summary(logs)[-1] == ("ERROR", "Resultado")
+    assert "WARNING" not in [level for level, _ in logs]
+
+
+def test_process_text_logs_never_include_text_answer_or_key(run_process_text, dummy_key):
+    leaked = {"content": json.dumps({**DATA, "nivel_de_criticidad": "respuesta-secreta"})}
+    _, _, logs = run_process_text("openai", leaked)
+    everything = " ".join(message for _, message in logs)
+    for secret in (SECRET_TEXT, "interno-42", "respuesta-secreta", dummy_key):
+        assert secret not in everything
+
+
+@pytest.mark.parametrize("text", ["", "  \n", None])
+def test_process_text_rejects_empty_text(run_process_text, text):
+    error, requests, logs = run_process_text("openai", {"content": VALID}, text=text)
+    assert isinstance(error, ValueError)
+    assert (requests, logs) == ([], [])
+
+
+def test_process_text_has_a_total_time_limit(run_process_text, monkeypatch):
+    monkeypatch.setattr(BaseLLMClient, "MAX_TOTAL_WAIT", 0.05)
+    monkeypatch.setattr(chain, "RETRY_WAIT", {"max": 5, "jitter": 0})  # Espera 1 s.
+    error, requests, logs = run_process_text("openai", {"content": "{no es json"})
+    assert isinstance(error, ProviderError)
+    assert BaseLLMClient.TOTAL_TIMEOUT_DETAIL in str(error)
+    assert len(requests) == 1
+    assert logs[-1][0] == "ERROR"
+
+
+def test_process_text_propagates_unexpected_errors(run_process_text, monkeypatch):
+    def broken(result):
+        raise RuntimeError("falla interna")
+
+    monkeypatch.setattr(chain, "_check_response", broken)
+    error, _, logs = run_process_text("openai", {"content": VALID})
+    assert isinstance(error, RuntimeError)
+    assert "error inesperado" in logs[-1][1]
+
+
+def test_process_text_missing_api_key_is_a_config_error():
+    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+        asyncio.run(process_text("Redis", provider="openai"))
+
+
+def test_concurrent_calls_do_not_mix_attempts(monkeypatch, caplog, fake_chat_model):
+    ok, _ = fake_chat_model("openai", {"content": VALID})
+    recovered, _ = fake_chat_model("anthropic", {"content": "{"}, {"content": VALID})
+    models = {"openai": ok, "anthropic": recovered}
+    monkeypatch.setattr(chain, "create_chat_model", models.get)
+
+    async def both():
+        await asyncio.gather(*(process_text("Redis", provider=name) for name in models))
+
+    with caplog.at_level(logging.INFO, logger="chain"):
+        asyncio.run(both())
+    results = [r.getMessage() for r in caplog.records if "Resultado" in r.getMessage()]
+    assert sorted(message.split(",")[0] for message in results) == [
+        "Resultado: correcto en el intento 1", "Resultado: correcto en el intento 2",
+    ]
