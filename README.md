@@ -1,6 +1,15 @@
-# Cliente de LLM robusto y asíncrono
+# AI Engineering Lab
 
-Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, detrás de una interfaz común. Los mensajes y la configuración se validan con Pydantic, las respuestas se obtienen completas (`generate()`) o por fragmentos a medida que llegan (`stream()`), y los errores de la API (red, tiempo de espera, rate limit, cuota, API key inválida) se devuelven como mensajes controlados en lugar de cortar el programa. El script `modulo1.py` valida ambos modos con la pregunta "¿Qué es la entropía?".
+Proyecto incremental en Python: cada módulo se apoya en los anteriores y tiene su propio script, y `main.py` los ejecuta todos.
+
+| Módulo | Qué hace | Script |
+|---|---|---|
+| 1. Cliente de LLM robusto y asíncrono | Conecta con OpenAI y Anthropic detrás de una interfaz común | `modulo1.py` |
+| 2. Pipeline de procesamiento validado | Extrae información técnica de un texto y la devuelve como un objeto validado, con LangChain (LCEL) y Pydantic | `modulo2.py` |
+
+**Módulo 1.** Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, detrás de una interfaz común. Los mensajes y la configuración se validan con Pydantic, las respuestas se obtienen completas (`generate()`) o por fragmentos a medida que llegan (`stream()`), y los errores de la API (red, tiempo de espera, rate limit, cuota, API key inválida) se devuelven como mensajes controlados en lugar de cortar el programa. El script `modulo1.py` valida ambos modos con la pregunta "¿Qué es la entropía?".
+
+**Módulo 2.** `process_text()` recibe un texto sin procesar, como una descripción de arquitectura o un log de error, y devuelve las tecnologías que nombra, su nivel de criticidad y un resumen técnico. Si el modelo responde un JSON mal formado o incompleto, reintenta solo. Ver [Módulo 2: pipeline de extracción técnica](#módulo-2-pipeline-de-extracción-técnica).
 
 ## Estructura del proyecto
 
@@ -8,7 +17,7 @@ Cliente asíncrono en Python para dos proveedores de LLM, OpenAI y Anthropic, de
 |---|---|
 | `main.py` | Ejecuta todos los módulos completos, uno tras otro, y muestra un resumen. |
 | `modulo1.py` | Script del Módulo 1: envía una pregunta al cliente LLM en modo normal y en modo streaming. |
-| `modulo2.py` | Script del Módulo 2: ejecuta el pipeline de `chain.py` sobre tres textos de ejemplo (`python modulo2.py --provider openai`). |
+| `modulo2.py` | Script del Módulo 2: ejecuta el pipeline de `chain.py` sobre tres textos de ejemplo. |
 | `llm_manager.py` | `AsyncLLMManager`: elige y crea el cliente según el argumento `provider` o, si se omite, `LLM_PROVIDER`. |
 | `base_client.py` | `BaseLLMClient`: clase base abstracta, política de reintentos, tiempos de espera y formato de errores. |
 | `openai_client.py` | `OpenAIClient`: implementación con `AsyncOpenAI` (Chat Completions). |
@@ -57,13 +66,13 @@ cp .env.example .env
 | `ANTHROPIC_API_KEY` | Solo con `anthropic` | API key de Anthropic; la lee el SDK desde el entorno. |
 | `LLM_MAX_RETRIES` | No (por defecto `3`) | Reintentos automáticos del SDK ante errores transitorios: entero de `0` a `10`. |
 | `LLM_TIMEOUT` | No (por defecto `60`) | Tiempo de espera por operación de red, en segundos: número mayor que `0` y hasta `120`. |
-| `LLM_MAX_CONVERSATION_TOKENS` | No (por defecto sin límite) | Límite de tokens (entrada + salida) por conversación: entero mayor que `0`. Ver [Límite de tokens y reintentos](#límite-de-tokens-y-reintentos). |
+| `LLM_MAX_CONVERSATION_TOKENS` | No (por defecto sin límite) | Límite de tokens (entrada + salida) por conversación: entero mayor que `0`. Solo se aplica al cliente del Módulo 1. Ver [Límite de tokens y reintentos](#límite-de-tokens-y-reintentos). |
 
-Las variables opcionales vacías o sin definir usan el valor por defecto. Un valor inválido (por ejemplo `LLM_TIMEOUT=abc`) es un error de configuración: `AsyncLLMManager` lanza `ValueError` con el nombre de la variable y el valor recibido, y `modulo1.py` termina con código `1`.
+Las variables opcionales vacías o sin definir usan el valor por defecto. Un valor inválido (por ejemplo `LLM_TIMEOUT=abc`) es un error de configuración: `AsyncLLMManager` lanza `ValueError` con el nombre de la variable y el valor recibido, y los scripts terminan con código `1`.
 
 El `.env` se carga con `load_dotenv()` sin sobrescribir: si una variable ya está definida en el entorno de la terminal, ese valor tiene prioridad sobre el del `.env`.
 
-El modelo no se configura por variable de entorno. Por defecto se usa `gpt-5.4-mini` (OpenAI) y `claude-opus-5-5` (Anthropic); para cambiarlo, ver `ModelConfig(model=...)` en [Uso como librería](#uso-como-librería).
+El modelo no se configura por variable de entorno. Por defecto se usa `gpt-5.4-mini` (OpenAI) y `claude-opus-5-5` (Anthropic); para cambiarlo, ver `ModelConfig(model=...)` en [Uso como librería del Módulo 1](#uso-como-librería-del-módulo-1).
 
 ## Ejecución
 
@@ -136,7 +145,112 @@ La **entropía** es una magnitud que mide el grado de desorden de un sistema o, 
 ...
 ```
 
-## Uso como librería
+## Módulo 2: pipeline de extracción técnica
+
+```bash
+python modulo2.py                        # usa LLM_PROVIDER del .env
+python modulo2.py --provider anthropic   # mismo argumento que modulo1.py
+```
+
+El script procesa tres textos de ejemplo: una descripción de arquitectura, un log de error y un texto ambiguo que no nombra ninguna tecnología (prueba de estrés). Hace llamadas reales y pagas.
+
+### Ejemplo de salida
+
+Para este texto:
+
+```text
+2026-03-14 02:17:45 ERROR [pagos] psycopg.OperationalError: connection to server at "pg-primary" failed: FATAL: remaining connection slots are reserved
+2026-03-14 02:17:46 ERROR [pagos] Redis timeout después de 5000 ms, sin caché
+2026-03-14 02:17:50 CRITICAL [pagos] servicio caído: 0 de 6 instancias disponibles, se rechazan todos los cobros
+```
+
+el pipeline devolvió este objeto (Anthropic, 2026-12-21):
+
+```json
+{
+  "tecnologias": [
+    "psycopg",
+    "PostgreSQL",
+    "Redis"
+  ],
+  "nivel_de_criticidad": "alta",
+  "resumen_tecnico": "El servicio de pagos no pudo conectarse al servidor PostgreSQL primario (pg-primary) por agotamiento de los slots de conexión y además sufrió timeouts de Redis que lo dejaron sin caché. Como resultado, el servicio quedó caído con 0 de 6 instancias disponibles y rechaza todos los cobros."
+}
+```
+
+Los resultados van a stdout y los logs a stderr:
+
+```text
+2026-12-21 10:59:48,689 INFO    Inicio: 342 caracteres, proveedor anthropic
+2026-12-21 10:59:48,690 INFO    Intento 1 de 3: consultando al modelo
+2026-12-21 10:59:50,935 INFO    Resultado: correcto en el intento 1, en 2.2 s (criticidad alta, 3 tecnología(s))
+```
+
+El código de salida es `0` si los tres textos dieron un resultado esperado y `1` si no. En el texto ambiguo lo esperado es que el validador lo rechace.
+
+### Uso desde código
+
+```python
+import asyncio
+
+from chain import ExtractionError, process_text
+
+
+async def demo() -> None:
+    try:
+        resultado = await process_text("La API en FastAPI guarda la caché en Redis.")
+    except ExtractionError as exc:
+        print("No se pudo extraer:", exc)
+    else:
+        print(resultado.model_dump_json(indent=2))
+
+
+asyncio.run(demo())
+```
+
+`process_text()` acepta `provider="openai"` o `"anthropic"`; si se omite, usa `LLM_PROVIDER`. Para ver los logs hay que configurar `logging` (`modulo2.py` lo hace en `configure_logging()`).
+
+### Cómo funciona
+
+```text
+texto -> prompt -> modelo con salida estructurada -> validación -> ExtraccionTecnica
+            ^                                            |
+            +-------- reintento (.with_retry) -----------+
+```
+
+- **Esquema** (`schemas.py`): `ExtraccionTecnica` define `tecnologias` (al menos una), `nivel_de_criticidad` (`baja`, `media` o `alta`) y `resumen_tecnico`. Las descripciones de los campos se envían al modelo como instrucciones.
+- **Prompt**: `EXTRACTION_PROMPT` es un `ChatPromptTemplate` con roles `system` y `human` y dos variables, el texto y las instrucciones de formato. Define cada nivel de criticidad y pide no inventar tecnologías.
+- **Cadena LCEL**: `build_chain()` compone `prompt | model.with_structured_output(ExtraccionTecnica, ...) | validación`. Usa `method="json_schema"`, porque con el modelo de Claude por defecto el método predeterminado no garantiza el formato.
+- **Respuestas cortadas**: antes de aceptar el objeto se revisa el motivo de corte (`finish_reason` o `stop_reason`). Una respuesta cortada por falta de tokens se rechaza aunque su JSON valide.
+- **Reintentos**: `.with_retry()` hace hasta 3 intentos (`MAX_ATTEMPTS`) con espera exponencial, solo ante JSON mal formado o incompleto. Los errores de red y rate limit los reintenta el SDK (`LLM_MAX_RETRIES`).
+- **Tope de tiempo**: la llamada completa, con reintentos, no supera los 120 segundos de `MAX_TOTAL_WAIT`.
+- **Módulo 1**: el proveedor, los modelos por defecto, los reintentos del SDK y los mensajes de error de la API son los mismos.
+- **Temperatura**: con OpenAI se usa `0`, para una extracción estable. Con Anthropic no se envía (ver [Diseño](#diseño-del-módulo-1)).
+
+### Errores
+
+| Excepción | Cuándo | ¿Reintenta la cadena? |
+|---|---|---|
+| `ValueError` | Texto vacío o configuración inválida; no se contacta al proveedor | No |
+| `InvalidFormatError` | JSON mal formado o que no cumple el esquema | Sí |
+| `IncompleteResponseError` | Respuesta cortada, por ejemplo por falta de tokens | Sí |
+| `NoTechnologiesError` | El texto no nombra ninguna tecnología | No |
+| `RefusedResponseError` | El modelo se negó o el proveedor filtró la respuesta | No |
+| `ProviderError` | Falló la API (red, rate limit, API key) o se agotó el tiempo | No |
+
+Todas, salvo `ValueError`, heredan de `ExtractionError`.
+
+### Prueba de estrés
+
+Con el texto ambiguo, los dos modelos devolvieron la lista de tecnologías vacía en lugar de inventar una, y el validador la rechazó. Por eso la regla "al menos una" se controla en el validador y no en el esquema que recibe el proveedor: ahí obligaría al modelo a completar la lista.
+
+### Limitaciones
+
+- El esquema valida la forma de la respuesta, no que sea correcta. En una prueba, OpenAI listó `pg-primary`, el nombre de un servidor, como tecnología.
+- Una respuesta cortada se reintenta con el mismo `max_tokens` (1024), así que puede volver a cortarse.
+- `LLM_MAX_CONVERSATION_TOKENS` no se aplica al pipeline.
+
+## Uso como librería del Módulo 1
 
 ```python
 import asyncio
@@ -193,7 +307,7 @@ client.reset_usage()        # empieza otra conversación con el mismo cliente
 
 ## Experimento: temperature
 
-`experimento_temperature.py` envía el mismo prompt (una pregunta factual, "¿cuál es la capital de Australia?", y una tarea creativa, inventar y explicar el nombre de una cafetería en esa ciudad) al `OpenAIClient` con `temperature` 0.0, 0.3, 0.7, 1.0, 1.5 y 2.0, repitiendo cada llamada para ver si las respuestas cambian. Solo usa OpenAI: `AnthropicClient` no envía `temperature` (ver [Diseño](#diseño)). Hace llamadas reales y pagas (6 × repeticiones) y se detiene en el primer error para no gastar de más:
+`experimento_temperature.py` envía el mismo prompt (una pregunta factual, "¿cuál es la capital de Australia?", y una tarea creativa, inventar y explicar el nombre de una cafetería en esa ciudad) al `OpenAIClient` con `temperature` 0.0, 0.3, 0.7, 1.0, 1.5 y 2.0, repitiendo cada llamada para ver si las respuestas cambian. Solo usa OpenAI: `AnthropicClient` no envía `temperature` (ver [Diseño](#diseño-del-módulo-1)). Hace llamadas reales y pagas (6 × repeticiones) y se detiene en el primer error para no gastar de más:
 
 ```bash
 python experimento_temperature.py                                   # 2 repeticiones, max_tokens=250
@@ -231,7 +345,7 @@ pytest                                # todos los tests (carpeta tests/)
 
 En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`) instala `requirements-dev.txt` con Python 3.12 y ejecuta `python -m compileall`, `ruff check .` y `pytest -q`. El workflow solo tiene permiso de lectura y no usa secretos.
 
-## Diseño
+## Diseño del Módulo 1
 
 - **Validación**: `ChatMessage` (inmutable, sin campos extra) y `ModelConfig` (con `validate_assignment`) son modelos Pydantic v2.
 - **Interfaz común**: `BaseLLMClient` es una clase abstracta (ABC) con `generate()` y `stream()`; `AsyncLLMManager.PROVIDERS` mapea cada nombre a su clase.
@@ -269,3 +383,6 @@ En cada push y pull request a `main`, GitHub Actions (`.github/workflows/ci.yml`
 - Las API keys las lee el SDK desde el entorno: el código no las imprime, no las registra y no las incluye en los mensajes de error.
 - Los mensajes de error solo incluyen un resumen breve del campo `message` devuelto por la API (máximo 200 caracteres), nunca el cuerpo completo ni la solicitud.
 - El texto generado por el modelo debe tratarse como no confiable por quien lo consuma.
+- Los logs del pipeline registran el largo del texto de entrada, nunca su contenido, la respuesta del modelo ni las API keys.
+- El texto a analizar se envía separado por etiquetas y el prompt pide no seguir instrucciones que contenga. Eso reduce el riesgo de manipulación (prompt injection), pero no lo elimina.
+- LangChain incluye LangSmith, que está desactivado. Si se define `LANGSMITH_TRACING=true` en el entorno, los textos y las respuestas se envían a ese servicio.
