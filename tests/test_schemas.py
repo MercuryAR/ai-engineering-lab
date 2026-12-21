@@ -123,3 +123,5 @@ def test_extraccion_schema_describes_every_field():
     properties = ExtraccionTecnica.model_json_schema()["properties"]
     assert set(properties) == set(EXTRACCION)
     assert all(prop.get("description") for prop in properties.values())
+    # Con minItems el proveedor obligaría al modelo a inventar una tecnología.
+    assert "minItems" not in properties["tecnologias"]

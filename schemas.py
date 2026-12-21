@@ -81,7 +81,6 @@ class ExtraccionTecnica(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tecnologias: list[str] = Field(
-        min_length=1,
         description=(
             "Tecnologías nombradas en el texto (lenguajes, frameworks, bases de datos, "
             "servicios), sin repetir. No incluir ninguna que el texto no mencione."
@@ -94,12 +93,17 @@ class ExtraccionTecnica(BaseModel):
         description="Resumen técnico del texto en una o dos oraciones, en español.",
     )
 
-    # Los textos vacíos se rechazan con validadores y no con ``min_length``,
-    # porque no todos los proveedores admiten ``minLength`` en el esquema.
+    # Los valores vacíos se rechazan con validadores y no con ``min_length``:
+    # - no todos los proveedores admiten ``minLength`` en el esquema;
+    # - con ``minItems: 1`` el proveedor obliga al modelo a completar la lista, y
+    #   ante un texto sin tecnologías tendría que inventar una. Así puede
+    #   devolverla vacía y el error se detecta aquí.
     @field_validator("tecnologias")
     @classmethod
     def tecnologias_not_blank(cls, value: list[str]) -> list[str]:
-        """Quita espacios sobrantes y rechaza nombres de tecnología vacíos."""
+        """Quita espacios sobrantes y rechaza una lista vacía o con nombres vacíos."""
+        if not value:
+            raise ValueError("debe haber al menos una tecnología")
         cleaned = [item.strip() for item in value]
         if not all(cleaned):
             raise ValueError("las tecnologías no pueden ser textos vacíos")
